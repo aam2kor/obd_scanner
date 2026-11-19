@@ -885,18 +885,29 @@ async def run_step4_ble_verification(address: Optional[str] = None):
         await ble.close()
 
 
-async def run_interactive_scanner(use_ble: bool, serial_port: str, ble_addr: Optional[str], physical_can: bool):
+async def run_interactive_scanner(
+    transport: str,
+    serial_port: str,
+    ble_addr: Optional[str],
+    physical_can: bool,
+):
     bus_mode = VCI_BUS_MODE_PHYSICAL_CAN if physical_can else VCI_BUS_MODE_SIM_LOOPBACK
     bus_label = "PHYSICAL CAN (TWAI GPIO21/22)" if physical_can else "VIRTUAL ECU LOOPBACK"
 
-    if use_ble:
-        print(f"Scanning for Bluetooth LE VCI '{VCI_BLE_NAME}'...")
-        vci = LeanDpduBleClient(device_name=VCI_BLE_NAME, address=ble_addr)
-        peer = await vci.connect_ble()
-        transport_label = f"Bluetooth LE NUS ({peer})"
-    else:
+    if transport == "serial":
         vci = AsyncSerialVciAdapter(serial_port, 115200)
         transport_label = f"USB-UART0 ({serial_port} @ 115200 baud)"
+    else:
+        from bt_classic_client import connect_vci_auto
+
+        print(f"Connecting to VCI '{VCI_BLE_NAME}' (policy='{transport}': BT Classic first -> BLE fallback)...")
+        vci, selected_mode, peer = await connect_vci_auto(
+            device_name=VCI_BLE_NAME,
+            address=ble_addr,
+            transport=transport,
+        )
+        mode_tag = "Bluetooth Classic SPP" if selected_mode == "bt-classic" else "Bluetooth LE NUS"
+        transport_label = f"{mode_tag} ({peer})"
 
     active_cll = 1
     await vci.pdu_set_com_param(CP_BAUDRATE, 500000, cll_id=active_cll)
@@ -1050,25 +1061,53 @@ async def run_serial_scanner_verification(serial_port: str = "/dev/ttyUSB0"):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="ESP32 Bluetooth LE & Serial OBD-II Diagnostic Scanner")
+    parser = argparse.ArgumentParser(description="ESP32 Dual-Mode Bluetooth (BT Classic SPP / BLE) & Serial OBD-II Scanner")
     parser.add_argument("--verify-ble", action="store_true", help="Run automated 8-step BLE NUS verification suite")
+    parser.add_argument("--verify-bt-classic", action="store_true", help="Run automated BT Classic SPP verification suite")
     parser.add_argument("--verify-serial", action="store_true", help="Run automated Serial scanner feature verification")
-    parser.add_argument("--ble", action="store_true", help="Connect interactively over Bluetooth LE (default unless --use-serial)")
-    parser.add_argument("--use-serial", action="store_true", help="Connect interactively over wired USB-UART0 instead of BLE")
+    parser.add_argument(
+        "--transport",
+        choices=["auto", "bt-classic", "ble", "serial"],
+        default="auto",
+        help="Connection transport policy (default: auto = BT Classic first, BLE fallback)",
+    )
+    parser.add_argument("--ble", action="store_true", help="Shorthand for --transport ble")
+    parser.add_argument("--use-serial", action="store_true", help="Shorthand for --transport serial")
     parser.add_argument("--serial", default="/dev/ttyUSB0", help="Serial port path for wired mode (default: /dev/ttyUSB0)")
-    parser.add_argument("--address", default=None, help="Optional BLE MAC address of ESP32-OBD-VCI")
+    parser.add_argument("--address", default=None, help="Optional Bluetooth MAC address of ESP32-OBD-VCI")
     parser.add_argument("--physical-can", action="store_true", help="Use Physical CAN (TWAI GPIO21/22) instead of SimLoopback")
     args = parser.parse_args()
 
     if args.verify_ble:
         asyncio.run(run_step4_ble_verification(address=args.address))
+    elif args.verify_bt_classic:
+        async def _verify_btc():
+            from bt_classic_client import connect_vci_auto
+            vci, used, peer = await connect_vci_auto(address=args.address, transport="bt-classic")
+            try:
+                print(f"Connected ({used}): {peer}")
+                ver = await vci.get_version_info()
+                vbatt = await vci.read_vbatt_mv()
+                await vci.pdu_connect(bus_mode=VCI_BUS_MODE_SIM_LOOPBACK, cll_id=1)
+                _, evt = await vci.pdu_start_com_primitive(b"\x01\x0C", cll_id=1)
+                res = vci.parse_result_event(evt)
+                rpm = ((res.pdu[2] << 8) | res.pdu[3]) / 4.0
+                print(f"FW={format_version_u32(ver['fw_version'])}, VBATT={vbatt} mV, RPM={rpm:.1f}")
+                await vci.pdu_disconnect(cll_id=0)
+            finally:
+                await vci.close()
+        asyncio.run(_verify_btc())
     elif args.verify_serial:
         asyncio.run(run_serial_scanner_verification(serial_port=args.serial))
     else:
-        use_ble_mode = not args.use_serial
+        transport = args.transport
+        if args.use_serial:
+            transport = "serial"
+        elif args.ble:
+            transport = "ble"
         asyncio.run(
             run_interactive_scanner(
-                use_ble=use_ble_mode,
+                transport=transport,
                 serial_port=args.serial,
                 ble_addr=args.address,
                 physical_can=args.physical_can,

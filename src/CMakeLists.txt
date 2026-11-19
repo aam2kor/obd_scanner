@@ -6,6 +6,9 @@ idf_component_register(
         "can_hal.c"
         "ecu_sim.c"
         "isotp.c"
+        "tx_priority_queue.c"
+        "bt_dual_mode.c"
+        "bt_spp.c"
         "ble_nus.c"
     INCLUDE_DIRS
         "."

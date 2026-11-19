@@ -133,6 +133,18 @@ typedef enum {
     CP_BLE_WAKE_COUNT                       = 0xF008, /* Total wakeups back to Active state */
     CP_BLE_MAX_BONDS                        = 0xF009, /* Max stored BLE bonds in NVM (CONFIG_BT_NIMBLE_MAX_BONDS) */
     CP_BLE_BOND_COUNT                       = 0xF00A, /* Active bonded peer count in NVM */
+
+    /* Bluetooth Classic Link Telemetry & SYS-025/026 Diagnostics (Read-Only) */
+    CP_BTC_RFCOMM_MTU                       = 0xF011, /* Negotiated RFCOMM MTU in bytes (>= 512) */
+    CP_BTC_LSTO_MS                          = 0xF012, /* Configured Link Supervision Timeout in ms (5000) */
+    CP_BTC_IN_SNIFF                         = 0xF013, /* 1 if in Sniff Mode (>10s idle), 0 if Active */
+    CP_BTC_SNIFF_ENTRY_COUNT                = 0xF014, /* Total transitions into Sniff Mode */
+    CP_BTC_SNIFF_WAKE_COUNT                 = 0xF015, /* Total wakeups from Sniff Mode to Active */
+    CP_BTC_BOND_COUNT                       = 0xF016, /* Active BR/EDR bonded device count (0..4) */
+    CP_BTC_MAX_BONDS                        = 0xF017, /* Max BR/EDR LRU bond table size (4) */
+    CP_BTC_TX_DATA_DROPS                    = 0xF018, /* SYS-025 FIFO-dropped 0x81 Data packet count */
+    CP_BTC_TX_OVERRUN_FLAG                  = 0xF019, /* SYS-025 latched Data TX overrun flag (0/1) */
+    CP_BTC_ACTIVE_TRANSPORT                 = 0xF01A, /* 0=None, 1=BT Classic SPP, 2=BLE NUS */
 } dpdu_comparam_id_t;
 
 /* Addressing Types (for CP_ADDRESSING_TYPE) */

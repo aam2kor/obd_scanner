@@ -37,8 +37,15 @@
 #define VCI_MF_POOL_COUNT           3U      /* 3x 4,095-byte Multi-Frame RX assembly buffers */
 #define VCI_ISOTP_MAX_PDU_LEN       4095U   /* Max standard ISO 15765-2 12-bit FF payload */
 #define VCI_MAX_PACKET_PAYLOAD      4103U   /* 8B header fields + 4095B N-PDU */
-#define VCI_BLE_RX_RING_SIZE        512U    /* SPSC lock-free ringbuffer size for BLE NUS RX */
+#define VCI_BLE_RX_RING_SIZE        2048U   /* SPSC lock-free ringbuffer size for wireless RX (BT Classic / BLE) */
 #define VCI_CAN_MAX_DLC             8U      /* Classic CAN maximum data length code in bytes */
+
+/* Dual-Mode Wireless TX Priority Queues (SYS-025) */
+#define VCI_TX_CTRL_QUEUE_BYTES     512U    /* High-priority Control TX queue (>= 256B: 0x80/0x82/0x83) */
+#define VCI_TX_DATA_QUEUE_BYTES     8192U   /* Data TX queue (>= 4KB: 0x81 PDU_IT_RESULT, FIFO-drop on stall) */
+#define VCI_BT_MAX_BONDS            4U      /* Maximum bonded devices with LRU eviction (SYS-022) */
+#define VCI_BT_PAIRING_WINDOW_US    120000000ULL /* 120-second post-boot pairing window (SYS-022) */
+#define VCI_BT_DEVICE_NAME_PREFIX   "ESP32-OBD-VCI"
 
 /* Firmware & Hardware Identification (for PDUGetVersion / IOCTL_GET_CABLE_ID) */
 #define VCI_FW_VERSION_U32          0x00020100UL /* v2.1.0 */

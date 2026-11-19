@@ -9,6 +9,8 @@
 #include "isotp.h"
 #include "led_status.h"
 #include "ble_nus.h"
+#include "bt_spp.h"
+#include "bt_dual_mode.h"
 #include "esp_timer.h"
 #include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
@@ -708,6 +710,33 @@ void dpdu_engine_handle_host_cmd(
                         else if (param_id == CP_BLE_WAKE_COUNT)      val = ls.active_wake_count;
                         else if (param_id == CP_BLE_MAX_BONDS)       val = (uint32_t)ls.max_bonds;
                         else if (param_id == CP_BLE_BOND_COUNT)      val = (uint32_t)ls.bond_count;
+                    } else {
+                        val = 0UL;
+                    }
+                    break;
+                }
+                case CP_BTC_RFCOMM_MTU:
+                case CP_BTC_LSTO_MS:
+                case CP_BTC_IN_SNIFF:
+                case CP_BTC_SNIFF_ENTRY_COUNT:
+                case CP_BTC_SNIFF_WAKE_COUNT:
+                case CP_BTC_BOND_COUNT:
+                case CP_BTC_MAX_BONDS:
+                case CP_BTC_TX_DATA_DROPS:
+                case CP_BTC_TX_OVERRUN_FLAG:
+                case CP_BTC_ACTIVE_TRANSPORT: {
+                    bt_classic_link_status_t bs;
+                    if (bt_spp_get_link_status(&bs) == ESP_OK) {
+                        if (param_id == CP_BTC_RFCOMM_MTU)             val = (uint32_t)bs.rfcomm_mtu;
+                        else if (param_id == CP_BTC_LSTO_MS)           val = (uint32_t)bs.lsto_ms;
+                        else if (param_id == CP_BTC_IN_SNIFF)          val = bs.in_sniff_mode ? 1UL : 0UL;
+                        else if (param_id == CP_BTC_SNIFF_ENTRY_COUNT) val = bs.sniff_entry_count;
+                        else if (param_id == CP_BTC_SNIFF_WAKE_COUNT)  val = bs.sniff_wake_count;
+                        else if (param_id == CP_BTC_BOND_COUNT)        val = (uint32_t)bs.bond_count;
+                        else if (param_id == CP_BTC_MAX_BONDS)         val = (uint32_t)bs.max_bonds;
+                        else if (param_id == CP_BTC_TX_DATA_DROPS)     val = bs.tx_data_drops;
+                        else if (param_id == CP_BTC_TX_OVERRUN_FLAG)   val = bs.tx_overrun_flag ? 1UL : 0UL;
+                        else if (param_id == CP_BTC_ACTIVE_TRANSPORT)  val = (uint32_t)bt_dual_mode_get_active_transport();
                     } else {
                         val = 0UL;
                     }

@@ -19,6 +19,9 @@
 #include "dpdu_protocol.h"
 #include "can_hal.h"
 #include "ecu_sim.h"
+#include "tx_priority_queue.h"
+#include "bt_dual_mode.h"
+#include "bt_spp.h"
 #include "ble_nus.h"
 
 /* Shared VCI Engine State (8 CLLs, 4-slot queues, ComParams) */
@@ -85,6 +88,8 @@ static void host_send_packet(
         xSemaphoreTake(s_host_tx_mutex, portMAX_DELAY);
     }
 
+    bool is_control = (msg_type != PDU_IT_RESULT);
+
     if (payload_len <= 256U) {
         size_t wire_len = dpdu_encode_packet(
             msg_type,
@@ -98,7 +103,10 @@ static void host_send_packet(
         );
         if (wire_len > 0U) {
             uart_write_bytes(VCI_HOST_UART_NUM, (const char *)small_wire, wire_len);
-            if (ble_nus_is_connected()) {
+            if (bt_spp_is_connected()) {
+                (void)tx_pq_enqueue(is_control, small_wire, wire_len);
+                bt_spp_kick_tx();
+            } else if (ble_nus_is_connected()) {
                 (void)ble_nus_send(small_wire, wire_len);
             }
         }
@@ -126,7 +134,10 @@ static void host_send_packet(
         uart_write_bytes(VCI_HOST_UART_NUM, (const char *)payload, payload_len);
         uart_write_bytes(VCI_HOST_UART_NUM, (const char *)crc_bytes, sizeof(crc_bytes));
 
-        if (ble_nus_is_connected()) {
+        if (bt_spp_is_connected()) {
+            (void)tx_pq_enqueue_parts(is_control, hdr, sizeof(hdr), payload, payload_len, crc_bytes, sizeof(crc_bytes));
+            bt_spp_kick_tx();
+        } else if (ble_nus_is_connected()) {
             (void)ble_nus_send(hdr, sizeof(hdr));
             (void)ble_nus_send(payload, payload_len);
             (void)ble_nus_send(crc_bytes, sizeof(crc_bytes));
@@ -228,13 +239,14 @@ static void host_io_task(void *arg)
         }
 
         /* 2. Read USB-UART0 without blocking for a full 256B buffer timeout */
+        bool wireless_connected = bt_spp_is_connected() || ble_nus_is_connected();
         size_t buffered = 0U;
         (void)uart_get_buffered_data_len(VCI_HOST_UART_NUM, &buffered);
         int rx_len = 0;
         if (buffered > 0U) {
             size_t to_read = (buffered < sizeof(rx_chunk)) ? buffered : sizeof(rx_chunk);
             rx_len = uart_read_bytes(VCI_HOST_UART_NUM, rx_chunk, to_read, 0);
-        } else if (!ble_nus_is_connected()) {
+        } else if (!wireless_connected) {
             rx_len = uart_read_bytes(VCI_HOST_UART_NUM, rx_chunk, 1U, 1);
         }
 
@@ -256,7 +268,7 @@ static void host_io_task(void *arg)
             }
         }
 
-        if (!had_activity && ble_nus_is_connected()) {
+        if (!had_activity && wireless_connected) {
             (void)ulTaskNotifyTake(pdTRUE, 1);
         }
     }
@@ -319,8 +331,12 @@ void app_main(void)
     );
     ESP_ERROR_CHECK(rt_rc == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
 
-    /* 4. Initialize Host Transports: UART0 (Wired) & NimBLE GATT NUS (Wireless, Core 0) */
+    /* 4. Initialize Host Transports: UART0 (Wired) & Dual-Mode Bluetooth (BT Classic SPP + BLE NUS, Core 0) */
     host_uart_init();
+    ESP_ERROR_CHECK(tx_pq_init());
+    ESP_ERROR_CHECK(bt_dual_mode_init());
+    bt_spp_set_disconnect_cb(on_ble_nus_disconnect);
+    ESP_ERROR_CHECK(bt_spp_init(on_ble_nus_rx));
     ble_nus_set_disconnect_cb(on_ble_nus_disconnect);
     ESP_ERROR_CHECK(ble_nus_init(on_ble_nus_rx));
 
