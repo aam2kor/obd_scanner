@@ -5,7 +5,7 @@
 - **Status**: `Approved`
 - **Verdict**: `Go`
 - **Last Updated**: `2026-11-27`
-- **Target Branch / Commit**: `main` / `<pending>`
+- **Target Branch / Commit**: `main` / `c3c6cd7`
 
 ---
 
