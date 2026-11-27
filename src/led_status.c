@@ -10,6 +10,11 @@
 #include "driver/gpio.h"
 #include "esp_timer.h"
 
+#define LED_TICK_PERIOD_MS          50U
+#define LED_OTA_HALF_PERIOD_TICKS   2U  /* 2 * 50ms = 100ms ON / 100ms OFF (5 Hz) */
+#define LED_IDLE_PERIOD_TICKS       20U /* 20 * 50ms = 1000ms (1 Hz) */
+#define LED_IDLE_HALF_PERIOD_TICKS  10U /* 500ms ON / 500ms OFF */
+
 static volatile vci_led_mode_t s_led_mode = VCI_LED_DISCONNECTED;
 static volatile int64_t s_activity_until_us = 0;
 
@@ -22,21 +27,24 @@ static void led_status_task(void *arg)
         int64_t now_us = esp_timer_get_time();
         uint32_t level = 0;
 
-        if (now_us < s_activity_until_us) {
+        if (s_led_mode == VCI_LED_OTA_UPDATE) {
+            /* Continuous 5 Hz blink (100ms ON / 100ms OFF; precedence over activity pulses) */
+            level = ((tick / LED_OTA_HALF_PERIOD_TICKS) & 1U) ? 1U : 0U;
+        } else if (now_us < s_activity_until_us) {
             /* Fast 10 Hz activity flash (50ms ON, 50ms OFF) */
             level = (tick & 1U) ? 1U : 0U;
         } else if (s_led_mode == VCI_LED_CONNECTED_IDLE) {
             /* Steady 1 Hz blink (500ms ON, 500ms OFF at 50ms tick) */
-            level = ((tick % 20U) < 10U) ? 1U : 0U;
+            level = ((tick % LED_IDLE_PERIOD_TICKS) < LED_IDLE_HALF_PERIOD_TICKS) ? 1U : 0U;
         } else {
             /* Disconnected: brief double-pulse every 1s (ticks 0, 2 ON out of 20) */
-            uint32_t phase = tick % 20U;
+            uint32_t phase = tick % LED_IDLE_PERIOD_TICKS;
             level = (phase == 0U || phase == 2U) ? 1U : 0U;
         }
 
         gpio_set_level(VCI_LED_GPIO, level);
         tick++;
-        vTaskDelay(pdMS_TO_TICKS(50));
+        vTaskDelay(pdMS_TO_TICKS(LED_TICK_PERIOD_MS));
     }
 }
 

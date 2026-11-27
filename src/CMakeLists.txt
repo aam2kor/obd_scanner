@@ -10,6 +10,7 @@ idf_component_register(
         "bt_dual_mode.c"
         "bt_spp.c"
         "ble_nus.c"
+        "ota_manager.c"
     INCLUDE_DIRS
         "."
 )

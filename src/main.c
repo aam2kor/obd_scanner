@@ -23,6 +23,7 @@
 #include "bt_dual_mode.h"
 #include "bt_spp.h"
 #include "ble_nus.h"
+#include "ota_manager.h"
 
 /* Shared VCI Engine State (8 CLLs, 4-slot queues, ComParams) */
 static dpdu_vci_state_t  s_vci_state;
@@ -170,6 +171,7 @@ static void emit_rx_framing_error(uint8_t cll_id, uint8_t cop_id, uint16_t vendo
 static void on_ble_nus_disconnect(void)
 {
     s_ble_destruct_pending = true;
+    ota_manager_request_abort();
     /* Mark all active ComPrimitives as cancelled immediately so Core 1 aborts within <= 5 ms */
     for (uint8_t c = 0U; c < VCI_MAX_CLLS; c++) {
         for (uint8_t s = 0U; s < VCI_CLL_COP_QUEUE_DEPTH; s++) {
@@ -178,6 +180,9 @@ static void on_ble_nus_disconnect(void)
     }
     if (s_vci_rt_task_hdl != NULL) {
         xTaskNotifyGive(s_vci_rt_task_hdl);
+    }
+    if (s_host_io_task_hdl != NULL) {
+        xTaskNotifyGive(s_host_io_task_hdl);
     }
 }
 
@@ -216,7 +221,9 @@ static void host_io_task(void *arg)
     while (1) {
         bool had_activity = false;
 
-        /* 1. Drain any pending BLE NUS RX bytes first */
+        ota_manager_poll();
+
+        /* 1. Drain any pending BLE NUS / BT Classic SPP RX bytes first */
         uint16_t tail = s_ble_rx_tail;
         while (tail != s_ble_rx_head) {
             had_activity = true;
@@ -226,7 +233,7 @@ static void host_io_task(void *arg)
 
             dpdu_parse_result_t res = dpdu_parser_feed_byte(&s_ble_parser, byte);
             if (res == DPDU_PARSE_OK) {
-                dpdu_engine_handle_host_cmd(&s_vci_state, &s_ble_parser.frame, host_send_packet);
+                dpdu_engine_handle_host_cmd(&s_vci_state, &s_ble_parser.frame, host_send_packet, true);
                 if (s_vci_rt_task_hdl != NULL) {
                     xTaskNotifyGive(s_vci_rt_task_hdl);
                 }
@@ -255,7 +262,7 @@ static void host_io_task(void *arg)
             for (int i = 0; i < rx_len; i++) {
                 dpdu_parse_result_t res = dpdu_parser_feed_byte(&s_uart_parser, rx_chunk[i]);
                 if (res == DPDU_PARSE_OK) {
-                    dpdu_engine_handle_host_cmd(&s_vci_state, &s_uart_parser.frame, host_send_packet);
+                    dpdu_engine_handle_host_cmd(&s_vci_state, &s_uart_parser.frame, host_send_packet, false);
                     if (s_vci_rt_task_hdl != NULL) {
                         xTaskNotifyGive(s_vci_rt_task_hdl);
                     }
@@ -267,6 +274,8 @@ static void host_io_task(void *arg)
                 }
             }
         }
+
+        ota_manager_poll();
 
         if (!had_activity && wireless_connected) {
             (void)ulTaskNotifyTake(pdTRUE, 1);
@@ -340,7 +349,8 @@ void app_main(void)
     ble_nus_set_disconnect_cb(on_ble_nus_disconnect);
     ESP_ERROR_CHECK(ble_nus_init(on_ble_nus_rx));
 
-    /* 5. Launch Host I/O Task on Core 0 (PRO_CPU) */
+    /* 5. Initialize OTA Manager & Launch Host I/O Task on Core 0 (PRO_CPU) */
+    ESP_ERROR_CHECK(ota_manager_init());
     BaseType_t io_rc = xTaskCreatePinnedToCore(
         host_io_task,
         "host_io",
@@ -351,4 +361,7 @@ void app_main(void)
         VCI_CORE_HOST_IO
     );
     ESP_ERROR_CHECK(io_rc == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
+
+    /* 6. Autonomous Boot Self-Check (FR-008): confirm pending OTA slot only after core & BT init succeed */
+    ota_manager_confirm_boot_if_pending();
 }

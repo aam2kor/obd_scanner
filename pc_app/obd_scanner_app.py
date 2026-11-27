@@ -279,6 +279,12 @@ class LeanDpduBleClient:
                 while not self._rx_queue.empty():
                     self._rx_queue.get_nowait()
                 await self.client.start_notify(NUS_TX_CHAR_UUID, self._on_nus_tx_notify)
+                try:
+                    backend = getattr(self.client, "_backend", None)
+                    if backend is not None and hasattr(backend, "_acquire_mtu"):
+                        await backend._acquire_mtu()
+                except Exception:
+                    pass
                 return f"{target_device.name or self.device_name} [{target_device.address}] (LE Security Mode 1, Level 2)"
             except Exception as e:
                 last_err = e
@@ -896,6 +902,7 @@ async def run_interactive_scanner(
 
     if transport == "serial":
         vci = AsyncSerialVciAdapter(serial_port, 115200)
+        selected_mode = "serial"
         transport_label = f"USB-UART0 ({serial_port} @ 115200 baud)"
     else:
         from bt_classic_client import connect_vci_auto
@@ -932,6 +939,7 @@ async def run_interactive_scanner(
             print("  6) Multi-ECU / Multi-CLL Discovery & Active CLL Switcher (CLL 1..8)")
             print("  7) Runtime ISO 22900-2 ComParam Inspector & Tuner (13 ComParams)")
             print("  8) Send Custom Hex OBD-II / UDS Request (11-bit or 29-bit CAN)")
+            print("  9) Update VCI Firmware (Bluetooth OTA)")
             print("  q) Disconnect & Quit")
             choice = input("Select option: ").strip().lower()
 
@@ -1035,6 +1043,38 @@ async def run_interactive_scanner(
                     elif evt:
                         print(f"  Error Event (0x83): {evt.payload.hex(' ')}")
 
+            elif choice == "9":
+                if selected_mode == "serial":
+                    print("  [OTA] Wireless firmware update requires Bluetooth Classic or BLE (not USB-UART0).")
+                    continue
+                fw_path = input("  Enter path to firmware .bin file: ").strip()
+                if not fw_path:
+                    print("  [OTA] Cancelled (no path provided).")
+                    continue
+                from vci_ota import run_firmware_update, validate_firmware_file
+
+                try:
+                    validate_firmware_file(fw_path)
+                except (OSError, ValueError) as exc:
+                    print(f"  [OTA] Invalid firmware file: {exc}")
+                    continue
+
+                print("  [OTA] Disconnecting all active OBD-II CLLs before entering Update Mode...")
+                await vci.pdu_disconnect(cll_id=0)
+                ota_res = await run_firmware_update(
+                    bin_path=fw_path,
+                    transport=transport if transport != "serial" else "auto",
+                    address=ble_addr,
+                    existing_client=vci,
+                    existing_transport=selected_mode,
+                    verify_reboot=True,
+                )
+                if ota_res.success:
+                    print("  [OTA] Firmware update completed and verified! Exiting scanner session.")
+                    break
+                print(f"  [OTA] Firmware update failed: {ota_res.error_message}")
+                break
+
             elif choice == "q":
                 await vci.pdu_disconnect(cll_id=0)
                 break
@@ -1065,6 +1105,12 @@ def main():
     parser.add_argument("--verify-ble", action="store_true", help="Run automated 8-step BLE NUS verification suite")
     parser.add_argument("--verify-bt-classic", action="store_true", help="Run automated BT Classic SPP verification suite")
     parser.add_argument("--verify-serial", action="store_true", help="Run automated Serial scanner feature verification")
+    parser.add_argument(
+        "--update-fw",
+        metavar="PATH",
+        default=None,
+        help="Flash a new VCI firmware .bin image wirelessly over Bluetooth Classic / BLE",
+    )
     parser.add_argument(
         "--transport",
         choices=["auto", "bt-classic", "ble", "serial"],
@@ -1099,6 +1145,27 @@ def main():
         asyncio.run(_verify_btc())
     elif args.verify_serial:
         asyncio.run(run_serial_scanner_verification(serial_port=args.serial))
+    elif args.update_fw:
+        from vci_ota import EXIT_CONNECT_ERR, run_firmware_update
+
+        ota_transport = args.transport
+        if args.ble:
+            ota_transport = "ble"
+        elif args.use_serial or ota_transport == "serial":
+            print("[OTA] ERROR: Wireless firmware update requires Bluetooth (auto, bt-classic, or ble).", file=sys.stderr)
+            sys.exit(EXIT_CONNECT_ERR)
+
+        res = asyncio.run(
+            run_firmware_update(
+                bin_path=args.update_fw,
+                transport=ota_transport,
+                address=args.address,
+                verify_reboot=True,
+            )
+        )
+        if not res.success:
+            print(f"[OTA] ERROR: {res.error_message}", file=sys.stderr)
+        sys.exit(res.exit_code)
     else:
         transport = args.transport
         if args.use_serial:

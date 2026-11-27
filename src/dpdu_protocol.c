@@ -11,6 +11,7 @@
 #include "ble_nus.h"
 #include "bt_spp.h"
 #include "bt_dual_mode.h"
+#include "ota_manager.h"
 #include "esp_timer.h"
 #include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
@@ -367,7 +368,9 @@ void dpdu_engine_destruct_all(dpdu_vci_state_t *state, dpdu_send_pkt_fn_t send_f
 
     isotp_mf_pool_reset_all();
     can_hal_stop();
-    led_status_set_mode(VCI_LED_DISCONNECTED);
+    if (!ota_manager_is_active()) {
+        led_status_set_mode(VCI_LED_DISCONNECTED);
+    }
 
     if (emit_events && send_fn != NULL) {
         for (uint8_t i = 0U; i < offline_cnt; i++) {
@@ -440,7 +443,8 @@ static void handle_mod_ctrl_ioctl(
 void dpdu_engine_handle_host_cmd(
     dpdu_vci_state_t *state,
     const dpdu_frame_t *cmd,
-    dpdu_send_pkt_fn_t send_fn
+    dpdu_send_pkt_fn_t send_fn,
+    bool from_wireless
 )
 {
     if (state == NULL || cmd == NULL) {
@@ -450,11 +454,22 @@ void dpdu_engine_handle_host_cmd(
     state->rx_cmd_count++;
 
     switch (cmd->msg_type) {
+        case PDU_CMD_OTA_BEGIN:
+        case PDU_CMD_OTA_DATA:
+        case PDU_CMD_OTA_COMMIT:
+        case PDU_CMD_OTA_ABORT:
+            ota_manager_handle_cmd(state, cmd, send_fn, from_wireless);
+            return;
+
         case PDU_CMD_MOD_CTRL:
             handle_mod_ctrl_ioctl(state, cmd, send_fn);
             return;
 
         case PDU_CMD_CONNECT: {
+            if (ota_manager_is_active()) {
+                emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_ERR_OTA_IN_PROGRESS, NULL, 0U);
+                return;
+            }
             dpdu_cll_t *cll = get_cll(state, cmd->cll_id);
             if (cll == NULL) {
                 emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
@@ -540,7 +555,9 @@ void dpdu_engine_handle_host_cmd(
             isotp_mf_pool_release_cll(cmd->cll_id);
             if (stop_can) {
                 can_hal_stop();
-                led_status_set_mode(VCI_LED_DISCONNECTED);
+                if (!ota_manager_is_active()) {
+                    led_status_set_mode(VCI_LED_DISCONNECTED);
+                }
             }
             emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_NOERROR, NULL, 0U);
             emit_it_status(send_fn, cmd->cll_id, 0U, PDU_CLLST_OFFLINE);
@@ -757,6 +774,10 @@ void dpdu_engine_handle_host_cmd(
             /* Requirement 7 StartComPrimitive payload:
              * [ NumSendCycles (1B) | NumRecvCycles (1B) | CycleTime_ms (2B) | CAN_ID (4B) | N-PDU (1..4095B) ]
              */
+            if (ota_manager_is_active()) {
+                emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_ERR_OTA_IN_PROGRESS, NULL, 0U);
+                return;
+            }
             dpdu_cll_t *cll = get_cll(state, cmd->cll_id);
             if (cll == NULL || cmd->cop_id == 0U || cmd->length < 9U) {
                 emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);

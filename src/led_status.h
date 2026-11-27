@@ -11,6 +11,7 @@
 typedef enum {
     VCI_LED_DISCONNECTED = 0,   /* Double-blink heartbeat every 1s */
     VCI_LED_CONNECTED_IDLE,     /* Steady 1 Hz blink (500ms ON / 500ms OFF) */
+    VCI_LED_OTA_UPDATE,         /* Continuous 5 Hz blink (100ms ON / 100ms OFF; overrides activity pulse) */
 } vci_led_mode_t;
 
 #define VCI_LED_ACTIVITY_PULSE_DURATION_US  250000LL /* 250 ms activity flash */

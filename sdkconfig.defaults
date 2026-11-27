@@ -1,8 +1,9 @@
-# ESP32 4MB SPI Flash + Custom 2MB App Partition for Dual-Mode Bluetooth (BTDM)
+# ESP32 4MB SPI Flash + Dual-Slot 1.94MB A/B OTA Partition Table for Dual-Mode Bluetooth (BTDM)
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
 CONFIG_SPI_FLASH_SUPPORT_BOYA_CHIP=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 
 # Dual-Mode Bluetooth (BR/EDR Classic SPP v1.2 + BLE GATT NUS) via Bluedroid (Pinned to Core 0 PRO_CPU)
 CONFIG_BT_ENABLED=y

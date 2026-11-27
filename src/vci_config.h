@@ -37,8 +37,15 @@
 #define VCI_MF_POOL_COUNT           3U      /* 3x 4,095-byte Multi-Frame RX assembly buffers */
 #define VCI_ISOTP_MAX_PDU_LEN       4095U   /* Max standard ISO 15765-2 12-bit FF payload */
 #define VCI_MAX_PACKET_PAYLOAD      4103U   /* 8B header fields + 4095B N-PDU */
-#define VCI_BLE_RX_RING_SIZE        2048U   /* SPSC lock-free ringbuffer size for wireless RX (BT Classic / BLE) */
+#define VCI_BLE_RX_RING_SIZE        4096U   /* SPSC lock-free ringbuffer size for wireless RX (BT Classic / BLE / OTA) */
 #define VCI_CAN_MAX_DLC             8U      /* Classic CAN maximum data length code in bytes */
+
+/* Wireless Bluetooth OTA Update Constants (FR-002..FR-010, NFR-001..NFR-005) */
+#define VCI_OTA_MAX_CHUNK_BTC         2048U        /* Max OTA chunk payload over BT Classic SPP */
+#define VCI_OTA_MAX_CHUNK_BLE         1024U        /* Max OTA chunk payload over BLE GATT NUS */
+#define VCI_OTA_INACTIVITY_TIMEOUT_US 15000000ULL  /* 15-second OTA inactivity abort watchdog */
+#define VCI_OTA_REBOOT_DELAY_US       500000ULL    /* 500 ms post-commit ACK flush delay before reboot */
+#define VCI_OTA_SHA256_LEN            32U          /* SHA-256 digest length in bytes */
 
 /* Dual-Mode Wireless TX Priority Queues (SYS-025) */
 #define VCI_TX_CTRL_QUEUE_BYTES     512U    /* High-priority Control TX queue (>= 256B: 0x80/0x82/0x83) */

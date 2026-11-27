@@ -34,6 +34,12 @@ typedef enum {
     PDU_CMD_GET_STATUS                      = 0x06, /* Module/CLL Diagnostics Status Query */
     PDU_CMD_GET_COMPARAM                    = 0x07, /* GetComParam (CLL_ID=1..8): [Param_ID(2B)] */
     PDU_CMD_MOD_CTRL                        = 0x08, /* Module IOCTL / GetVersion (CLL_ID=0x00): [IOCTL_ID(2B)] */
+
+    /* Vendor Wireless Bluetooth OTA Commands (CLL_ID=0x00) */
+    PDU_CMD_OTA_BEGIN                       = 0x10, /* [image_size(4B LE)|sha256(32B)] -> ACK [max_chunk(2B)|slot_size(4B)] */
+    PDU_CMD_OTA_DATA                        = 0x11, /* [offset(4B LE)|chunk_data(1..max_chunk)] -> ACK [next_offset(4B)] */
+    PDU_CMD_OTA_COMMIT                      = 0x12, /* [] -> Verify SHA-256 & image, set boot slot, ACK & reboot in 500ms */
+    PDU_CMD_OTA_ABORT                       = 0x13, /* [] -> Abort active OTA session and return to IDLE */
 } dpdu_cmd_opcode_t;
 
 /* VCI -> Host Packet Msg_Types (0x80..0xFF) */
@@ -57,6 +63,15 @@ typedef enum {
     PDU_ERR_COMM_PC_TO_VCI_OVERRUN          = 0x03, /* CLL 4-slot queue is full */
     PDU_ERR_FCT_NOT_SUPPORTED               = 0x04, /* Unsupported protocol, Msg_Type, or IOCTL */
     PDU_ERR_BAUDRATE_CONFLICT               = 0x05, /* Conflicting CP_Baudrate while another CLL is online */
+
+    /* Vendor OTA Synchronous 0x80 Error Status Codes */
+    PDU_ERR_OTA_NOT_ENCRYPTED               = 0x10, /* Link is not an encrypted Bluetooth connection */
+    PDU_ERR_OTA_ACTIVE_CLL                  = 0x11, /* One or more OBD-II CLLs are currently online */
+    PDU_ERR_OTA_IN_PROGRESS                 = 0x12, /* OTA already active or diagnostic cmd blocked during OTA */
+    PDU_ERR_OTA_SIZE_INVALID                = 0x13, /* image_size == 0, > slot_size, or chunk overflows image_size */
+    PDU_ERR_OTA_SEQ_MISMATCH                = 0x14, /* Chunk offset != expected offset, or OTA not active */
+    PDU_ERR_OTA_VERIFY_FAILED               = 0x15, /* Incomplete transfer, SHA-256 mismatch, or invalid ESP32 image */
+    PDU_ERR_OTA_FLASH_ERR                   = 0x16, /* Underlying esp_ota_* flash operation error */
 } dpdu_status_t;
 
 #define PDU_STATUS_BUSY                     PDU_ERR_COMM_PC_TO_VCI_OVERRUN
@@ -341,7 +356,8 @@ void dpdu_engine_destruct_all(dpdu_vci_state_t *state, dpdu_send_pkt_fn_t send_f
 void dpdu_engine_handle_host_cmd(
     dpdu_vci_state_t *state,
     const dpdu_frame_t *cmd,
-    dpdu_send_pkt_fn_t send_fn
+    dpdu_send_pkt_fn_t send_fn,
+    bool from_wireless
 );
 
 /**
