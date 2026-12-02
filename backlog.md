@@ -22,15 +22,12 @@
 
 ## 1A. Critical App-ICD Alignment Conflicts (Tracked in Feature 2: `icd-protocol-alignment`)
 
-- **Command Opcode (`Msg_Type`) Collisions:** Current firmware uses `0x01`–`0x09` for diagnostics and `0x10`–`0x13` for OTA, whereas the App ICD assigns `0x01`–`0x04` to `MOD_GET_VERSION`/`MOD_IOCTL`/`AUTH_START`/`AUTH_CHECK`, **`0x10`–`0x13` to `CLL_CREATE`/`CLL_CONNECT`/`CLL_DISCONNECT`/`CLL_DESTROY`**, `0x20`–`0x21` to `SET_COM_PARAM`/`SET_FILTER`, `0x30`–`0x31` to `START/CANCEL_COM_PRIMITIVE`, and **`0x70`–`0x72` to `FOTA_BEGIN`/`DATA`/`VERIFY`**.
-- **Event & Status Code Collisions:** `0x80` ACK requires a leading `Echo_Msg_Type (1B)` byte; `0x80` Status codes (`0x01`–`0x05`), `0x82` Status codes (`0x8001`/`0x8010`/`0x8011`), and `0x83` Error codes (`0x9001`–`0x9003`) differ from current firmware enumerations.
-- **ComParam ID Collisions:** All `Param_ID` values after `0x0001` (`CP_Baudrate`) differ (`0x0002`–`0x0007`, `0x0010`–`0x0017`, `0x0020`–`0x0024`, `0x0030`–`0x0033`, `0x0040`–`0x0042`).
-- **Payload Format Differences:** `MOD_GET_VERSION` (`0x01` returns 33+ B structured identity), `START_COM_PRIMITIVE` (`0x30` adds leading `Prim_Type (1B)`), `CANCEL_COM_PRIMITIVE` (`0x31` uses `COP_ID = 0xFF` for cancel-all), `SET_FILTER` (`0x21` uses `[Filter_Num|Type|Mask|Pattern]`), and `FOTA` (`0x70`–`0x72` moves SHA-256 + ECDSA signature to `0x72`).
-- **ICD Clarifications to Confirm with App Developer:**
-  1. `SET_FILTER (0x21)` 11-bit vs 29-bit `IDE` bit encoding (e.g., bit 31 of `Pattern_ID` vs. inherited from CLL `CP_AddressingMode`).
-  2. `CP_AddressingMode (0x0002)` values for Extended (`N_TA`) / Mixed (`N_AE`) addressing (`SYS-011`).
-  3. Bit-packing of shared `Param_ID`s (`0x0010` `CP_As/Ar`, `0x0022` `CP_P3Phys/Func`, `0x0040` `CP_EcuAddress/TesterAddress`, `0x0042` `CP_P1Max/P4Min`).
-  4. Optional `0x73` `FOTA_ABORT` opcode (or disconnect-only abort).
+**Locked Reference Specification:** [docs/HOST_VCI_ICD_v1.1.md](docs/HOST_VCI_ICD_v1.1.md) (all 7 ICD v1.0 ambiguities resolved and locked).
+
+- **Command Opcode (`Msg_Type`) Collisions:** Current firmware uses `0x01`–`0x09` for diagnostics and `0x10`–`0x13` for OTA, whereas ICD v1.1 assigns `0x01`–`0x05` to `MOD_GET_VERSION`/`MOD_IOCTL`/`AUTH_START`/`AUTH_CHECK`/`GET_STATUS`, **`0x10`–`0x13` to `CLL_CREATE`/`CLL_CONNECT`/`CLL_DISCONNECT`/`CLL_DESTROY`**, `0x20`–`0x22` to `SET_COM_PARAM`/`SET_FILTER`/`GET_COM_PARAM`, `0x30`–`0x31` to `START/CANCEL_COM_PRIMITIVE`, and **`0x70`–`0x73` to `FOTA_BEGIN`/`DATA`/`VERIFY`/`ABORT`**.
+- **Event & Status Code Collisions:** `0x80` ACK requires a leading `Echo_Msg_Type (1B)` byte; `0x80` Status codes (`0x00`–`0x08`), `0x82` Status codes (`0x8000`–`0x8002`, `0x8010`–`0x8013`), `0x83` Error codes (`0x9001`–`0x9003`), and `0x83` `Vendor_SubCode` (`0x0000`–`0x000C`) must be aligned.
+- **ComParam ID Collisions:** All `Param_ID` values after `0x0001` (`CP_Baudrate`) must be remapped to ICD v1.1 (`0x0002`–`0x000A`, `0x0010`–`0x0018`, `0x0020`–`0x0025`, `0x0030`–`0x0034`, `0x0040`–`0x004B`) with universal Bit 31 (`0x80000000`) `IDE` flag.
+- **Payload Format Differences:** `MOD_GET_VERSION` (`0x01`), `START_COM_PRIMITIVE` (`0x30`), `CANCEL_COM_PRIMITIVE` (`0x31`, `COP_ID = 0xFF`), `SET_FILTER` (`0x21`), and `FOTA` (`0x70`–`0x73`) must match ICD v1.1 byte layouts.
 
 ---
 
