@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-pc_app/test_vci_ota.py — Developer Unit Tests for Wireless Bluetooth OTA Engine & CLI.
+pc_app/test_vci_ota.py — Developer Unit Tests for ICD v1.1 Framing, FOTA Engine & CLI.
 """
 
 import asyncio
@@ -12,21 +12,29 @@ import unittest
 from unittest.mock import patch
 
 from dpdu_client import (
+    DPDU_CAN_IDE_FLAG,
+    DPDU_MAX_PAYLOAD,
     DpduFrame,
     DpduStreamParser,
-    PDU_CMD_OTA_ABORT,
-    PDU_CMD_OTA_BEGIN,
-    PDU_CMD_OTA_COMMIT,
-    PDU_CMD_OTA_DATA,
-    PDU_ERR_CRC_MISMATCH,
+    PDU_CMD_FOTA_ABORT,
+    PDU_CMD_FOTA_BEGIN,
+    PDU_CMD_FOTA_DATA,
+    PDU_CMD_FOTA_VERIFY,
+    PDU_ERR_AUTH_REQUIRED,
+    PDU_ERR_CLL_CONNECTED,
     PDU_ERR_EVT_RX_ERROR,
-    PDU_ERR_OTA_ACTIVE_CLL,
-    PDU_ERR_OTA_FLASH_ERR,
-    PDU_ERR_OTA_VERIFY_FAILED,
+    PDU_ERR_FOTA_FLASH,
     PDU_EVT_CMD_ACK,
     PDU_IT_ERROR,
     PDU_STATUS_NOERROR,
+    PDU_SUB_NONE,
+    VCI_OTA_ECDSA_SIG_LEN,
+    VCI_OTA_MAX_CHUNK_SIZE,
+    ack_payload,
+    decode_can_id,
+    encode_can_id,
     format_status_code,
+    parse_mod_get_version_payload,
 )
 import vci_fw_update
 from vci_ota import (
@@ -42,16 +50,16 @@ from vci_ota import (
 
 
 class MockBtClassicOtaVci:
-    """In-memory mock VCI implementing the 0xAA55 wire protocol & OTA state machine."""
+    """In-memory mock VCI implementing ICD v1.1 0xAA55 wire protocol & FOTA (0x70..0x73)."""
 
     def __init__(
         self,
         fw_version: int = 0x00020100,
-        max_chunk: int = 2048,
+        max_chunk: int = VCI_OTA_MAX_CHUNK_SIZE,
         slot_size: int = 0x1F0000,
         begin_status: int = PDU_STATUS_NOERROR,
         data_err_at_offset: int = -1,
-        data_err_status: int = PDU_ERR_OTA_FLASH_ERR,
+        data_err_status: int = PDU_ERR_FOTA_FLASH,
         commit_status: int = PDU_STATUS_NOERROR,
         inject_crc_err_once_at_offset: int = -1,
     ):
@@ -71,8 +79,8 @@ class MockBtClassicOtaVci:
         self.closed = False
         self.aborted = False
         self.received_image = bytearray()
-        self.expected_sha = b""
         self.expected_size = 0
+        self.received_svn = 0
 
     def alloc_cop_id(self) -> int:
         cid = self._next_cop_id
@@ -100,33 +108,34 @@ class MockBtClassicOtaVci:
             if frame is not None:
                 self._handle_frame(frame)
 
-    def _enqueue_ack(self, cop_id: int, status: int, payload: bytes = b""):
+    def _enqueue_ack(self, echo_msg_type: int, cop_id: int, status: int, data: bytes = b""):
         self._rx_queue.put_nowait(
             DpduFrame(
                 msg_type=PDU_EVT_CMD_ACK,
                 cll_id=0,
                 cop_id=cop_id,
                 status=status,
-                payload=payload,
+                payload=bytes([echo_msg_type]) + data,
             )
         )
 
     def _handle_frame(self, frame: DpduFrame):
-        if frame.msg_type == PDU_CMD_OTA_BEGIN:
+        if frame.msg_type == PDU_CMD_FOTA_BEGIN:
+            assert len(frame.payload) == 6
             if self.begin_status != PDU_STATUS_NOERROR:
-                self._enqueue_ack(frame.cop_id, self.begin_status)
+                self._enqueue_ack(PDU_CMD_FOTA_BEGIN, frame.cop_id, self.begin_status)
                 return
-            self.expected_size = struct.unpack("<I", frame.payload[:4])[0]
-            self.expected_sha = frame.payload[4:36]
+            self.expected_size, self.received_svn = struct.unpack("<IH", frame.payload[:6])
             self.received_image = bytearray()
             rsp = struct.pack("<HI", self.max_chunk, self.slot_size)
-            self._enqueue_ack(frame.cop_id, PDU_STATUS_NOERROR, rsp)
+            self._enqueue_ack(PDU_CMD_FOTA_BEGIN, frame.cop_id, PDU_STATUS_NOERROR, rsp)
 
-        elif frame.msg_type == PDU_CMD_OTA_DATA:
+        elif frame.msg_type == PDU_CMD_FOTA_DATA:
             offset = struct.unpack("<I", frame.payload[:4])[0]
             chunk = frame.payload[4:]
+            assert len(chunk) <= VCI_OTA_MAX_CHUNK_SIZE
             if self.data_err_at_offset >= 0 and offset == self.data_err_at_offset:
-                self._enqueue_ack(frame.cop_id, self.data_err_status)
+                self._enqueue_ack(PDU_CMD_FOTA_DATA, frame.cop_id, self.data_err_status)
                 return
             if (
                 self.inject_crc_err_once_at_offset >= 0
@@ -134,7 +143,7 @@ class MockBtClassicOtaVci:
                 and not self._crc_injected
             ):
                 self._crc_injected = True
-                err_pld = struct.pack("<IHH", 1000, PDU_ERR_EVT_RX_ERROR, PDU_ERR_CRC_MISMATCH)
+                err_pld = struct.pack("<IHH", 1000, PDU_ERR_EVT_RX_ERROR, PDU_SUB_NONE)
                 self._rx_queue.put_nowait(
                     DpduFrame(msg_type=PDU_IT_ERROR, cll_id=0, cop_id=frame.cop_id, status=0, payload=err_pld)
                 )
@@ -142,21 +151,25 @@ class MockBtClassicOtaVci:
 
             assert offset == len(self.received_image)
             self.received_image.extend(chunk)
-            self._enqueue_ack(frame.cop_id, PDU_STATUS_NOERROR, struct.pack("<I", len(self.received_image)))
+            self._enqueue_ack(
+                PDU_CMD_FOTA_DATA, frame.cop_id, PDU_STATUS_NOERROR, struct.pack("<I", len(self.received_image))
+            )
 
-        elif frame.msg_type == PDU_CMD_OTA_COMMIT:
+        elif frame.msg_type == PDU_CMD_FOTA_VERIFY:
+            assert len(frame.payload) == VCI_OTA_ECDSA_SIG_LEN + 32
             if self.commit_status != PDU_STATUS_NOERROR:
-                self._enqueue_ack(frame.cop_id, self.commit_status)
+                self._enqueue_ack(PDU_CMD_FOTA_VERIFY, frame.cop_id, self.commit_status)
                 return
+            expected_sha = frame.payload[VCI_OTA_ECDSA_SIG_LEN : VCI_OTA_ECDSA_SIG_LEN + 32]
             actual_sha = hashlib.sha256(self.received_image).digest()
-            if len(self.received_image) != self.expected_size or actual_sha != self.expected_sha:
-                self._enqueue_ack(frame.cop_id, PDU_ERR_OTA_VERIFY_FAILED)
+            if len(self.received_image) != self.expected_size or actual_sha != expected_sha:
+                self._enqueue_ack(PDU_CMD_FOTA_VERIFY, frame.cop_id, PDU_ERR_AUTH_REQUIRED)
                 return
-            self._enqueue_ack(frame.cop_id, PDU_STATUS_NOERROR)
+            self._enqueue_ack(PDU_CMD_FOTA_VERIFY, frame.cop_id, PDU_STATUS_NOERROR)
 
-        elif frame.msg_type == PDU_CMD_OTA_ABORT:
+        elif frame.msg_type == PDU_CMD_FOTA_ABORT:
             self.aborted = True
-            self._enqueue_ack(frame.cop_id, PDU_STATUS_NOERROR)
+            self._enqueue_ack(PDU_CMD_FOTA_ABORT, frame.cop_id, PDU_STATUS_NOERROR)
 
 
 class MockBleTransportClient:
@@ -184,6 +197,51 @@ class MockBleTransportClient:
         assert response is False
         self.write_sizes.append(len(data))
         await self._backend.send_raw(data)
+
+
+class TestIcdWireCodecUnit(unittest.TestCase):
+    def test_bit31_can_id_codec(self):
+        self.assertEqual(encode_can_id(0x7E0, False), 0x000007E0)
+        self.assertEqual(encode_can_id(0x18DAF110, True), 0x98DAF110)
+        self.assertEqual(encode_can_id(0x123, True), DPDU_CAN_IDE_FLAG | 0x123)
+        self.assertEqual(decode_can_id(0x000007E8), (0x7E8, False))
+        self.assertEqual(decode_can_id(0x80000123), (0x123, True))
+        with self.assertRaises(ValueError):
+            decode_can_id(0x00000800)  # 11-bit with bit 11 set
+        with self.assertRaises(ValueError):
+            decode_can_id(0xA0000001)  # 29-bit with bit 29 set
+
+    def test_4104b_max_payload_roundtrip(self):
+        payload = bytes((i & 0xFF) for i in range(DPDU_MAX_PAYLOAD))
+        raw = DpduFrame(msg_type=0x30, cll_id=1, cop_id=1, status=0, payload=payload).encode()
+        parser = DpduStreamParser()
+        parsed = None
+        for b in raw:
+            parsed = parser.feed_byte(b)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(len(parsed.payload), DPDU_MAX_PAYLOAD)
+        self.assertEqual(parsed.payload, payload)
+
+    def test_mod_get_version_parser_and_ack_payload(self):
+        uid = bytes([0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF])
+        body = (
+            b"OpenVCI\x00"
+            + b"AABBCCDDEEFF"
+            + bytes([1, 0, 0])
+            + bytes([2, 1, 0])
+            + uid
+            + bytes([6])
+            + uid
+        )
+        ack = DpduFrame(msg_type=PDU_EVT_CMD_ACK, cll_id=0, cop_id=0, status=0, payload=bytes([0x01]) + body)
+        self.assertEqual(len(ack.payload), 40)
+        parsed = parse_mod_get_version_payload(ack_payload(ack))
+        self.assertEqual(parsed["vendor"], "OpenVCI")
+        self.assertEqual(parsed["serial"], "AABBCCDDEEFF")
+        self.assertEqual(parsed["hw_version"], (1, 0, 0))
+        self.assertEqual(parsed["fw_version"], (2, 1, 0))
+        self.assertEqual(parsed["bd_addr"], "AA:BB:CC:DD:EE:FF")
+        self.assertEqual(parsed["controller_uid"], uid)
 
 
 class TestVciOtaUnit(unittest.TestCase):
@@ -222,12 +280,12 @@ class TestVciOtaUnit(unittest.TestCase):
         self.assertIn("512.0 / 1024.0 KB", line)
         self.assertIn("KB/s", line)
         self.assertIn("ETA", line)
-        self.assertEqual(format_status_code(PDU_ERR_OTA_ACTIVE_CLL), "OTA_ACTIVE_CLL (0x11)")
-        self.assertEqual(format_status_code(PDU_ERR_OTA_VERIFY_FAILED), "OTA_VERIFY_FAILED (0x15)")
+        self.assertEqual(format_status_code(PDU_ERR_CLL_CONNECTED), "CLL_CONNECTED (0x03)")
+        self.assertEqual(format_status_code(PDU_ERR_AUTH_REQUIRED), "AUTH_REQUIRED_OR_SIG_FAIL (0x05)")
 
     def test_happy_path_bt_classic_and_post_reboot_verify(self):
-        vci_pre = MockBtClassicOtaVci(fw_version=0x00020100, max_chunk=2048)
-        vci_post = MockBtClassicOtaVci(fw_version=0x00020200, max_chunk=2048)
+        vci_pre = MockBtClassicOtaVci(fw_version=0x00020100, max_chunk=VCI_OTA_MAX_CHUNK_SIZE)
+        vci_post = MockBtClassicOtaVci(fw_version=0x00020200, max_chunk=VCI_OTA_MAX_CHUNK_SIZE)
         connect_calls = 0
         progress_events = []
 
@@ -264,7 +322,7 @@ class TestVciOtaUnit(unittest.TestCase):
     def test_ble_mtu_chunking_and_crc_retry(self):
         backend = MockBtClassicOtaVci(
             fw_version=0x00020100,
-            max_chunk=1024,
+            max_chunk=VCI_OTA_MAX_CHUNK_SIZE,
             inject_crc_err_once_at_offset=1024,
         )
         ble_mock = MockBleTransportClient(backend, mtu_size=247)
@@ -287,7 +345,7 @@ class TestVciOtaUnit(unittest.TestCase):
         self.assertTrue(all(sz <= 244 for sz in ble_mock.write_sizes))
 
     def test_reject_active_cll(self):
-        vci = MockBtClassicOtaVci(begin_status=PDU_ERR_OTA_ACTIVE_CLL)
+        vci = MockBtClassicOtaVci(begin_status=PDU_ERR_CLL_CONNECTED)
 
         async def mock_connect(**_kwargs):
             return vci, "bt-classic", "MockVCI"
@@ -301,10 +359,10 @@ class TestVciOtaUnit(unittest.TestCase):
         )
         self.assertFalse(res.success)
         self.assertEqual(res.exit_code, EXIT_TRANSFER_ERR)
-        self.assertIn("OTA_ACTIVE_CLL", res.error_message)
+        self.assertIn("CLL_CONNECTED", res.error_message)
 
-    def test_reject_commit_verify_failed(self):
-        vci = MockBtClassicOtaVci(commit_status=PDU_ERR_OTA_VERIFY_FAILED)
+    def test_reject_verify_failed(self):
+        vci = MockBtClassicOtaVci(commit_status=PDU_ERR_AUTH_REQUIRED)
 
         async def mock_connect(**_kwargs):
             return vci, "bt-classic", "MockVCI"
@@ -318,7 +376,7 @@ class TestVciOtaUnit(unittest.TestCase):
         )
         self.assertFalse(res.success)
         self.assertEqual(res.exit_code, EXIT_TRANSFER_ERR)
-        self.assertIn("OTA_VERIFY_FAILED", res.error_message)
+        self.assertIn("AUTH_REQUIRED_OR_SIG_FAIL", res.error_message)
 
     def test_exit_codes_for_invalid_file_connect_and_reboot_timeout(self):
         res_file = asyncio.run(run_firmware_update(bin_path="/nonexistent/fw.bin"))
@@ -362,7 +420,7 @@ class TestVciOtaUnit(unittest.TestCase):
         vci = MockBtClassicOtaVci(
             max_chunk=1024,
             data_err_at_offset=1024,
-            data_err_status=PDU_ERR_OTA_FLASH_ERR,
+            data_err_status=PDU_ERR_FOTA_FLASH,
         )
 
         async def mock_connect(**_kwargs):
@@ -379,7 +437,7 @@ class TestVciOtaUnit(unittest.TestCase):
         self.assertEqual(res.exit_code, EXIT_TRANSFER_ERR)
         self.assertTrue(vci.aborted)
         self.assertEqual(res.bytes_sent, 1024)
-        self.assertIn("OTA_FLASH_ERR", res.error_message)
+        self.assertIn("FOTA_FLASH", res.error_message)
 
     def test_cancelled_error_mid_transfer_sends_abort(self):
         vci = MockBtClassicOtaVci(max_chunk=1024)
@@ -404,7 +462,7 @@ class TestVciOtaUnit(unittest.TestCase):
         self.assertTrue(vci.aborted)
 
     def test_ble_bluez_mtu_acquisition_prevents_20b_fallback(self):
-        """Regression test for BUG-001: ensure BlueZ _acquire_mtu() is called before slicing BLE writes."""
+        """Regression test: ensure BlueZ _acquire_mtu() is called before slicing BLE writes."""
         vci_backend = MockBtClassicOtaVci(fw_version=0x00020100, max_chunk=1024)
 
         class _FakeBluezBackend:
@@ -446,7 +504,6 @@ class TestVciOtaUnit(unittest.TestCase):
         )
         self.assertTrue(res.success)
         self.assertEqual(ble_mock.client._backend.acquire_calls, 1)
-        # 1038-byte OTA_DATA frames must be sliced into 244-byte writes (5 writes/frame), NOT 20-byte writes
         self.assertIn(244, ble_mock.client.write_sizes)
         self.assertTrue(all(sz <= 244 for sz in ble_mock.client.write_sizes))
 

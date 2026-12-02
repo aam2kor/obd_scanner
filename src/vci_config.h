@@ -49,13 +49,13 @@
 #define VCI_CLL_SF_BUF_SIZE         8U      /* 1 static 8-byte Single-Frame buffer per CLL */
 #define VCI_MF_POOL_COUNT           3U      /* 3x 4,095-byte Multi-Frame RX assembly buffers */
 #define VCI_ISOTP_MAX_PDU_LEN       4095U   /* Max standard ISO 15765-2 12-bit FF payload */
-#define VCI_MAX_PACKET_PAYLOAD      4103U   /* 8B header fields + 4095B N-PDU */
+#define VCI_MAX_PACKET_PAYLOAD      4104U   /* 9B header (0x30 / 0x81) + 4095B N-PDU */
 #define VCI_BLE_RX_RING_SIZE        4096U   /* SPSC lock-free ringbuffer size for wireless RX (BT Classic / BLE / OTA) */
 #define VCI_CAN_MAX_DLC             8U      /* Classic CAN maximum data length code in bytes */
 
-/* Wireless Bluetooth OTA Update Constants (FR-002..FR-010, NFR-001..NFR-005) */
-#define VCI_OTA_MAX_CHUNK_BTC         2048U        /* Max OTA chunk payload over BT Classic SPP */
-#define VCI_OTA_MAX_CHUNK_BLE         1024U        /* Max OTA chunk payload over BLE GATT NUS */
+/* Wireless Bluetooth FOTA Update Constants (ICD v1.1 0x70..0x73) */
+#define VCI_OTA_MAX_CHUNK_SIZE        1024U        /* ICD v1.1 unified chunk cap for BT Classic & BLE */
+#define VCI_OTA_ECDSA_SIG_LEN         64U          /* P-256 r||s placeholder (Feature 6) */
 #define VCI_OTA_INACTIVITY_TIMEOUT_US 15000000ULL  /* 15-second OTA inactivity abort watchdog */
 #define VCI_OTA_REBOOT_DELAY_US       500000ULL    /* 500 ms post-commit ACK flush delay before reboot */
 #define VCI_OTA_SHA256_LEN            32U          /* SHA-256 digest length in bytes */
@@ -67,7 +67,18 @@
 #define VCI_BT_PAIRING_WINDOW_US    120000000ULL /* 120-second post-boot pairing window (SYS-022) */
 #define VCI_BT_DEVICE_NAME_PREFIX   "ESP32-OBD-VCI"
 
-/* Firmware & Hardware Identification (for PDUGetVersion / IOCTL_GET_CABLE_ID) */
+/* MOD_GET_VERSION (0x01) Identity & IOCTL Constants (FR-002 / FR-003) */
+#define VCI_VENDOR_NAME             "OpenVCI"
+#define VCI_VENDOR_NAME_LEN         8U           /* ASCII NUL-padded */
+#define VCI_SERIAL_STR_LEN          12U          /* 12-char uppercase hex of 6B base MAC */
+#define VCI_HW_VER_MAJOR            1U
+#define VCI_HW_VER_MINOR            0U
+#define VCI_HW_VER_PATCH            0U
+#define VCI_FW_VER_MAJOR            2U
+#define VCI_FW_VER_MINOR            1U
+#define VCI_FW_VER_PATCH            0U
+#define VCI_BD_ADDR_LEN             6U
+#define VCI_CONTROLLER_UID_LEN      6U
 #define VCI_FW_VERSION_U32          0x00020100UL /* v2.1.0 */
 #define VCI_HW_VERSION_U32          0x00010000UL /* ESP32 Rev 1.0 */
 #define VCI_SAE_J1962_CABLE_ID      0x000007AAUL /* 1962 (SAE J1962 16-pin DLC) */

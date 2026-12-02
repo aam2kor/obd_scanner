@@ -15,51 +15,63 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from dpdu_client import (
-    CP_ADDRESSING_TYPE,
+    CP_ADDRESSING_MODE,
     CP_BAUDRATE,
     CP_BLOCK_SIZE,
+    CP_BS,
     CP_CAN_FILLER_BYTE,
+    CP_CAN_FUNC_REQ_ID,
     CP_CAN_PHYS_REQ_ID,
     CP_CAN_RESP_USDT_ID,
-    CP_N_BS_MS,
-    CP_N_CR_MS,
-    CP_P2_MAX_MS,
-    CP_P2_STAR_MS,
-    CP_P3_FUNC_MS,
-    CP_P3_PHYS_MS,
+    CP_CR,
+    CP_P2_MAX,
+    CP_P2_STAR,
+    CP_P3_FUNC,
+    CP_P3_PHYS,
     CP_ST_MIN,
-    DPDU_ADDR_FUNCTIONAL,
-    DPDU_ADDR_PHYSICAL,
+    DPDU_ADDR_MODE_11B_NORMAL,
+    DPDU_ADDR_MODE_29B_NORMAL_FIXED,
     DpduFrame,
     DpduResultEvent,
     DpduStreamParser,
     LeanDpduSerialClient,
     PDU_CLLST_OFFLINE,
     PDU_CLLST_ONLINE,
-    PDU_CMD_CANCEL_COP,
-    PDU_CMD_CONNECT,
-    PDU_CMD_DISCONNECT,
-    PDU_CMD_GET_COMPARAM,
+    PDU_CMD_CANCEL_COM_PRIMITIVE,
+    PDU_CMD_CLL_CONNECT,
+    PDU_CMD_CLL_CREATE,
+    PDU_CMD_CLL_DESTROY,
+    PDU_CMD_CLL_DISCONNECT,
+    PDU_CMD_GET_COM_PARAM,
     PDU_CMD_GET_STATUS,
-    PDU_CMD_MOD_CTRL,
-    PDU_CMD_SET_COMPARAM,
-    PDU_CMD_START_COP,
+    PDU_CMD_MOD_GET_VERSION,
+    PDU_CMD_MOD_IOCTL,
+    PDU_CMD_SET_COM_PARAM,
+    PDU_CMD_SET_FILTER,
+    PDU_CMD_START_COM_PRIMITIVE,
     PDU_COPST_CANCELLED,
     PDU_COPST_EXECUTING,
     PDU_COPST_FINISHED,
-    PDU_COPT_SENDRECV,
-    PDU_COPT_SEND_ONLY,
     PDU_EVT_CMD_ACK,
+    PDU_FILTER_TYPE_DISABLE,
+    PDU_FILTER_TYPE_PASS,
     PDU_IOCTL_GET_CABLE_ID,
-    PDU_IOCTL_GET_VERSION,
+    PDU_IOCTL_GET_CAN_STATE,
     PDU_IOCTL_READ_VBATT,
+    PDU_IOCTL_SET_BUS_MODE,
     PDU_IT_ERROR,
     PDU_IT_RESULT,
     PDU_IT_STATUS,
+    PDU_PRIM_SEND,
+    PDU_PRIM_SENDRECV,
+    PDU_PROT_OBD_CAN,
     PDU_STATUS_NOERROR,
     VCI_BUS_MODE_PHYSICAL_CAN,
     VCI_BUS_MODE_SIM_LOOPBACK,
+    ack_payload,
     decode_obd_dtcs,
+    encode_can_id,
+    parse_mod_get_version_payload,
 )
 
 NUS_SERVICE_UUID = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
@@ -89,21 +101,22 @@ OBD_MODE01_PID_NAMES: Dict[int, str] = {
     0x20: "PIDs Supported [21 - 40]",
 }
 
-# All 13 ISO 22900-2 ComParams supported per CLL
+# Core ICD v1.1 CAN ComParams supported per CLL
 COMPARAM_CATALOG: List[Tuple[int, str, str]] = [
     (CP_BAUDRATE, "CP_Baudrate", "bps"),
-    (CP_ADDRESSING_TYPE, "CP_AddressingType", "0=Func, 1=Phys"),
-    (CP_CAN_PHYS_REQ_ID, "CP_CanPhysReqId", "hex CAN ID"),
-    (CP_CAN_RESP_USDT_ID, "CP_CanRespUsdtId", "hex CAN ID"),
+    (CP_ADDRESSING_MODE, "CP_AddressingMode", "0..4"),
+    (CP_CAN_PHYS_REQ_ID, "CP_CanPhysReqId", "Bit-31 wire CAN ID"),
+    (CP_CAN_FUNC_REQ_ID, "CP_CanFuncReqId", "Bit-31 wire CAN ID"),
+    (CP_CAN_RESP_USDT_ID, "CP_CanRespUsdtId", "Bit-31 wire CAN ID"),
     (CP_CAN_FILLER_BYTE, "CP_CanFillerByte", "hex byte"),
     (CP_BLOCK_SIZE, "CP_BlockSize", "frames (0=unlim)"),
-    (CP_ST_MIN, "CP_STmin", "0-7F ms / F1-F9 100us"),
-    (CP_N_BS_MS, "CP_N_Bs", "ms"),
-    (CP_N_CR_MS, "CP_N_Cr", "ms"),
-    (CP_P2_MAX_MS, "CP_P2Max", "ms"),
-    (CP_P2_STAR_MS, "CP_P2Star", "ms"),
-    (CP_P3_PHYS_MS, "CP_P3Phys", "ms"),
-    (CP_P3_FUNC_MS, "CP_P3Func", "ms"),
+    (CP_ST_MIN, "CP_StMin", "0-7F ms / F1-F9 100us"),
+    (CP_BS, "CP_Bs", "ms"),
+    (CP_CR, "CP_Cr", "ms"),
+    (CP_P2_MAX, "CP_P2Max", "ms"),
+    (CP_P2_STAR, "CP_P2Star", "ms"),
+    (CP_P3_PHYS, "CP_P3Phys", "ms"),
+    (CP_P3_FUNC, "CP_P3Func", "ms"),
 ]
 
 # Standard Multi-ECU Physical CAN ID Table (ISO 15765-4)
@@ -316,11 +329,11 @@ class LeanDpduBleClient:
         self,
         msg_type: int,
         payload: bytes = b"",
-        cll_id: int = 1,
+        cll_id: int = 0,
         cop_id: int = 0,
         timeout: float = 2.0,
     ) -> DpduFrame:
-        if msg_type != PDU_CMD_CANCEL_COP and cop_id == 0:
+        if msg_type == PDU_CMD_START_COM_PRIMITIVE and cop_id == 0:
             cop_id = self.alloc_cop_id()
         req = DpduFrame(msg_type=msg_type, cll_id=cll_id, cop_id=cop_id, status=0, payload=payload)
         encoded = req.encode()
@@ -333,75 +346,108 @@ class LeanDpduBleClient:
                     f = await self.recv_frame(timeout=max(0.05, attempt_deadline - time.time()))
                     if f.msg_type == PDU_EVT_CMD_ACK and f.cll_id == cll_id and f.cop_id == cop_id:
                         self._deferred = skipped + self._deferred
+                        if len(f.payload) < 1 or f.payload[0] != msg_type:
+                            echo = f.payload[0] if f.payload else None
+                            raise ValueError(
+                                f"ICD v1.1 ACK Echo_Msg_Type mismatch over BLE: expected 0x{msg_type:02X}, got {echo}"
+                            )
                         return f
                     skipped.append(f)
             except asyncio.TimeoutError:
                 continue
-        raise TimeoutError("Timed out waiting for 0x80 synchronous Command ACK over BLE")
+        raise TimeoutError(f"Timed out waiting for 0x80 ACK (msg_type=0x{msg_type:02X}) over BLE")
 
-    async def pdu_ioctl(self, ioctl_id: int) -> DpduFrame:
+    async def mod_ioctl(self, ioctl_id: int, opt: bytes = b"", cll_id: int = 0) -> DpduFrame:
         return await self.send_and_recv_ack(
-            PDU_CMD_MOD_CTRL,
-            payload=struct.pack("<H", ioctl_id),
-            cll_id=0,
+            PDU_CMD_MOD_IOCTL,
+            payload=struct.pack("<H", ioctl_id) + opt,
+            cll_id=cll_id,
             cop_id=0,
         )
 
+    async def set_bus_mode(self, mode: int) -> DpduFrame:
+        return await self.mod_ioctl(PDU_IOCTL_SET_BUS_MODE, struct.pack("<B", mode), cll_id=0)
+
     async def read_vbatt_mv(self) -> int:
         """Read vehicle Pin 16 battery voltage in millivolts via IOCTL_READ_VBATT (0x0001)."""
-        ack = await self.pdu_ioctl(PDU_IOCTL_READ_VBATT)
-        assert ack.status == PDU_STATUS_NOERROR and len(ack.payload) == 4
-        return struct.unpack("<I", ack.payload)[0]
+        ack = await self.mod_ioctl(PDU_IOCTL_READ_VBATT)
+        data = ack_payload(ack)
+        assert ack.status == PDU_STATUS_NOERROR and len(data) == 4
+        return struct.unpack("<I", data)[0]
 
     async def get_cable_id(self) -> int:
         """Query connected diagnostic cable ID via IOCTL_GET_CABLE_ID (0x0002)."""
-        ack = await self.pdu_ioctl(PDU_IOCTL_GET_CABLE_ID)
-        assert ack.status == PDU_STATUS_NOERROR and len(ack.payload) == 4
-        return struct.unpack("<I", ack.payload)[0]
+        ack = await self.mod_ioctl(PDU_IOCTL_GET_CABLE_ID)
+        data = ack_payload(ack)
+        assert ack.status == PDU_STATUS_NOERROR and len(data) == 4
+        return struct.unpack("<I", data)[0]
 
     async def get_version_info(self) -> dict:
-        """Query VCI Firmware Version, Hardware Version, and eFuse MAC/Serial via PDUGetVersion (0x0003)."""
-        ack = await self.pdu_ioctl(PDU_IOCTL_GET_VERSION)
-        assert ack.status == PDU_STATUS_NOERROR and len(ack.payload) == 16
-        fw_ver, hw_ver = struct.unpack("<II", ack.payload[:8])
-        mac_str = ":".join(f"{b:02X}" for b in ack.payload[8:14])
+        """Query VCI Identity via ICD v1.1 MOD_GET_VERSION (0x01)."""
+        ack = await self.send_and_recv_ack(PDU_CMD_MOD_GET_VERSION, cll_id=0, cop_id=0)
+        assert ack.status == PDU_STATUS_NOERROR
+        ver = parse_mod_get_version_payload(ack_payload(ack))
+        fw_maj, fw_min, fw_pat = ver["fw_version"]
+        hw_maj, hw_min, hw_pat = ver["hw_version"]
+        fw_u32 = (fw_maj << 16) | (fw_min << 8) | fw_pat
+        hw_u32 = (hw_maj << 16) | (hw_min << 8) | hw_pat
         return {
-            "fw_version": fw_ver,
-            "fw_str": format_version_u32(fw_ver),
-            "hw_version": hw_ver,
-            "hw_str": format_version_u32(hw_ver),
-            "serial_mac": mac_str,
+            "vendor": ver["vendor"],
+            "serial": ver["serial"],
+            "fw_version": fw_u32,
+            "fw_tuple": ver["fw_version"],
+            "fw_str": format_version_u32(fw_u32),
+            "hw_version": hw_u32,
+            "hw_tuple": ver["hw_version"],
+            "hw_str": format_version_u32(hw_u32),
+            "serial_mac": ver["bd_addr"],
+            "controller_uid": ver["controller_uid"],
         }
 
-    async def pdu_get_status(self, cll_id: int = 1) -> dict:
-        rsp = await self.send_and_recv_ack(PDU_CMD_GET_STATUS, cll_id=cll_id)
-        assert rsp.status == PDU_STATUS_NOERROR and len(rsp.payload) == 16
-        online_mask, bus_mode, baud_khz, rx_cnt, crc_err, uptime_ms, req_id = struct.unpack(
-            "<BBHIHIH", rsp.payload
-        )
+    async def get_can_state(self) -> dict:
+        ack = await self.mod_ioctl(PDU_IOCTL_GET_CAN_STATE)
+        data = ack_payload(ack)
+        assert ack.status == PDU_STATUS_NOERROR and len(data) == 24
+        (
+            bus_state,
+            bus_mode,
+            baud_khz,
+            active_pass_filters,
+            bus_off_count,
+            recovery_count,
+            rx_accepted,
+            rx_dropped_rtr,
+            rx_dropped_filter,
+        ) = struct.unpack("<BBHB3xIIIHH", data)
         return {
-            "online_mask": online_mask,
-            "connected": bool(online_mask & (1 << (max(1, cll_id) - 1))),
+            "bus_state": bus_state,
             "bus_mode": bus_mode,
             "baud_khz": baud_khz,
-            "rx_cmd_count": rx_cnt,
-            "crc_err_count": crc_err,
-            "uptime_ms": uptime_ms,
-            "can_req_id": req_id,
+            "active_pass_filters": active_pass_filters,
+            "bus_off_count": bus_off_count,
+            "recovery_count": recovery_count,
+            "rx_accepted": rx_accepted,
+            "rx_dropped_rtr": rx_dropped_rtr,
+            "rx_dropped_filter": rx_dropped_filter,
         }
 
-    async def pdu_connect(
-        self,
-        bus_mode: int = VCI_BUS_MODE_SIM_LOOPBACK,
-        baud_khz: int = 0,
-        flags: int = 0,
-        cll_id: int = 1,
-    ) -> DpduFrame:
-        if baud_khz == 0 and flags == 0:
-            payload = struct.pack("<B", bus_mode)
-        else:
-            payload = struct.pack("<BHB", bus_mode, baud_khz, flags)
-        ack = await self.send_and_recv_ack(PDU_CMD_CONNECT, payload=payload, cll_id=cll_id)
+    async def get_status(self, cll_id: int = 0, cop_id: int = 0) -> dict:
+        rsp = await self.send_and_recv_ack(PDU_CMD_GET_STATUS, cll_id=cll_id, cop_id=cop_id)
+        data = ack_payload(rsp)
+        assert rsp.status == PDU_STATUS_NOERROR and len(data) == 6
+        status_code, ts_us = struct.unpack("<HI", data)
+        return {"status_code": status_code, "timestamp_us": ts_us}
+
+    async def cll_create(self, cll_id: int = 1, protocol_id: int = PDU_PROT_OBD_CAN) -> DpduFrame:
+        return await self.send_and_recv_ack(
+            PDU_CMD_CLL_CREATE,
+            payload=struct.pack("<B", protocol_id),
+            cll_id=cll_id,
+            cop_id=0,
+        )
+
+    async def cll_connect(self, cll_id: int = 1) -> DpduFrame:
+        ack = await self.send_and_recv_ack(PDU_CMD_CLL_CONNECT, cll_id=cll_id, cop_id=0)
         if ack.status == PDU_STATUS_NOERROR:
             deadline = time.time() + 1.0
             while time.time() < deadline:
@@ -410,8 +456,8 @@ class LeanDpduBleClient:
                     break
         return ack
 
-    async def pdu_disconnect(self, cll_id: int = 1) -> DpduFrame:
-        ack = await self.send_and_recv_ack(PDU_CMD_DISCONNECT, cll_id=cll_id)
+    async def cll_disconnect(self, cll_id: int = 1) -> DpduFrame:
+        ack = await self.send_and_recv_ack(PDU_CMD_CLL_DISCONNECT, cll_id=cll_id, cop_id=0)
         if ack.status == PDU_STATUS_NOERROR:
             try:
                 f = await self.recv_frame(timeout=0.1)
@@ -421,19 +467,48 @@ class LeanDpduBleClient:
                 pass
         return ack
 
+    async def cll_destroy(self, cll_id: int = 1) -> DpduFrame:
+        ack = await self.send_and_recv_ack(PDU_CMD_CLL_DESTROY, cll_id=cll_id, cop_id=0)
+        if ack.status == PDU_STATUS_NOERROR:
+            try:
+                f = await self.recv_frame(timeout=0.1)
+                if f.msg_type != PDU_IT_STATUS:
+                    self._deferred.insert(0, f)
+            except asyncio.TimeoutError:
+                pass
+        return ack
+
+    async def set_filter(
+        self,
+        cll_id: int,
+        slot: int,
+        enable: bool,
+        mask_wire: int = 0,
+        pattern_wire: int = 0,
+    ) -> DpduFrame:
+        filter_type = PDU_FILTER_TYPE_PASS if enable else PDU_FILTER_TYPE_DISABLE
+        payload = struct.pack("<BBII", slot, filter_type, mask_wire, pattern_wire)
+        return await self.send_and_recv_ack(PDU_CMD_SET_FILTER, payload=payload, cll_id=cll_id, cop_id=0)
+
     async def pdu_set_com_param(self, param_id: int, param_val: int, cll_id: int = 1) -> DpduFrame:
         payload = struct.pack("<HI", param_id, param_val)
-        return await self.send_and_recv_ack(PDU_CMD_SET_COMPARAM, payload=payload, cll_id=cll_id)
+        return await self.send_and_recv_ack(PDU_CMD_SET_COM_PARAM, payload=payload, cll_id=cll_id, cop_id=0)
 
     async def pdu_get_com_param(self, param_id: int, cll_id: int = 1) -> int:
-        rsp = await self.send_and_recv_ack(PDU_CMD_GET_COMPARAM, struct.pack("<H", param_id), cll_id=cll_id)
-        assert rsp.status == PDU_STATUS_NOERROR and len(rsp.payload) == 6
-        _, val = struct.unpack("<HI", rsp.payload)
+        rsp = await self.send_and_recv_ack(
+            PDU_CMD_GET_COM_PARAM,
+            payload=struct.pack("<H", param_id),
+            cll_id=cll_id,
+            cop_id=0,
+        )
+        data = ack_payload(rsp)
+        assert rsp.status == PDU_STATUS_NOERROR and len(data) == 6
+        _, val = struct.unpack("<HI", data)
         return val
 
-    async def pdu_cancel_com_primitive(self, cll_id: int = 1, cop_id: int = 0) -> DpduFrame:
-        """Send Out-of-Band CancelComPrimitive (0x05); cop_id=0 drains all 4 queue slots on cll_id."""
-        return await self.send_and_recv_ack(PDU_CMD_CANCEL_COP, cll_id=cll_id, cop_id=cop_id)
+    async def pdu_cancel_com_primitive(self, cll_id: int = 1, cop_id: int = 0xFF) -> DpduFrame:
+        """Send Out-of-Band CANCEL_COM_PRIMITIVE (0x31); cop_id=0xFF cancels all on cll_id."""
+        return await self.send_and_recv_ack(PDU_CMD_CANCEL_COM_PRIMITIVE, cll_id=cll_id, cop_id=cop_id)
 
     async def pdu_start_cyclic_cop(
         self,
@@ -443,40 +518,47 @@ class LeanDpduBleClient:
         cll_id: int = 1,
         can_id: int = 0,
     ) -> Tuple[int, DpduFrame]:
-        """Enqueue an autonomous VCI Cyclic StartComPrimitive and return (cop_id, ack)."""
+        """Enqueue an autonomous VCI Cyclic START_COM_PRIMITIVE (0x30) and return (cop_id, ack)."""
         cop_id = self.alloc_cop_id()
         payload = LeanDpduSerialClient.build_start_cop_payload(
             pdu_data,
-            num_send_cycles=num_send_cycles,
-            num_recv_cycles=1,
-            cycle_time_ms=cycle_time_ms,
+            prim_type=PDU_PRIM_SENDRECV,
+            num_send=num_send_cycles,
+            num_recv=1,
+            cycle_ms=cycle_time_ms,
             can_id=can_id,
         )
-        ack = await self.send_and_recv_ack(PDU_CMD_START_COP, payload=payload, cll_id=cll_id, cop_id=cop_id)
+        ack = await self.send_and_recv_ack(
+            PDU_CMD_START_COM_PRIMITIVE,
+            payload=payload,
+            cll_id=cll_id,
+            cop_id=cop_id,
+        )
         return cop_id, ack
 
     async def pdu_start_com_primitive(
         self,
         pdu_data: bytes,
-        cop_type: int = PDU_COPT_SENDRECV,
-        flags: int = 0,
+        prim_type: int = PDU_PRIM_SENDRECV,
         timeout: float = 2.5,
         cll_id: int = 1,
         can_id: int = 0,
+        num_recv: Optional[int] = None,
     ) -> Tuple[DpduFrame, Optional[DpduFrame]]:
-        _ = flags
-        num_recv = 0 if cop_type == PDU_COPT_SEND_ONLY else 1
+        if num_recv is None:
+            num_recv = 0 if prim_type == PDU_PRIM_SEND else 1
         cop_id = self.alloc_cop_id()
         payload = LeanDpduSerialClient.build_start_cop_payload(
             pdu_data,
-            num_send_cycles=1,
-            num_recv_cycles=num_recv,
-            cycle_time_ms=0,
+            prim_type=prim_type,
+            num_send=1,
+            num_recv=num_recv,
+            cycle_ms=0,
             can_id=can_id,
         )
         t0 = time.time()
         ack = await self.send_and_recv_ack(
-            PDU_CMD_START_COP,
+            PDU_CMD_START_COM_PRIMITIVE,
             payload=payload,
             cll_id=cll_id,
             cop_id=cop_id,
@@ -524,46 +606,64 @@ class AsyncSerialVciAdapter:
     async def recv_frame(self, timeout: float = 1.0) -> DpduFrame:
         return self.ser_client.recv_frame(timeout=timeout)
 
-    async def pdu_ioctl(self, ioctl_id: int) -> DpduFrame:
-        return self.ser_client.pdu_ioctl(ioctl_id)
+    async def mod_ioctl(self, ioctl_id: int, opt: bytes = b"", cll_id: int = 0) -> DpduFrame:
+        return self.ser_client.mod_ioctl(ioctl_id, opt=opt, cll_id=cll_id)
+
+    async def set_bus_mode(self, mode: int) -> DpduFrame:
+        return self.ser_client.set_bus_mode(mode)
 
     async def read_vbatt_mv(self) -> int:
-        ack = self.ser_client.pdu_ioctl(PDU_IOCTL_READ_VBATT)
-        assert ack.status == PDU_STATUS_NOERROR and len(ack.payload) == 4
-        return struct.unpack("<I", ack.payload)[0]
+        return self.ser_client.pdu_read_vbatt_mv()
 
     async def get_cable_id(self) -> int:
-        ack = self.ser_client.pdu_ioctl(PDU_IOCTL_GET_CABLE_ID)
-        assert ack.status == PDU_STATUS_NOERROR and len(ack.payload) == 4
-        return struct.unpack("<I", ack.payload)[0]
+        return self.ser_client.pdu_get_cable_id()
 
     async def get_version_info(self) -> dict:
-        ack = self.ser_client.pdu_ioctl(PDU_IOCTL_GET_VERSION)
-        assert ack.status == PDU_STATUS_NOERROR and len(ack.payload) == 16
-        fw_ver, hw_ver = struct.unpack("<II", ack.payload[:8])
-        mac_str = ":".join(f"{b:02X}" for b in ack.payload[8:14])
+        ver = self.ser_client.mod_get_version()
+        fw_maj, fw_min, fw_pat = ver["fw_version"]
+        hw_maj, hw_min, hw_pat = ver["hw_version"]
+        fw_u32 = (fw_maj << 16) | (fw_min << 8) | fw_pat
+        hw_u32 = (hw_maj << 16) | (hw_min << 8) | hw_pat
         return {
-            "fw_version": fw_ver,
-            "fw_str": format_version_u32(fw_ver),
-            "hw_version": hw_ver,
-            "hw_str": format_version_u32(hw_ver),
-            "serial_mac": mac_str,
+            "vendor": ver["vendor"],
+            "serial": ver["serial"],
+            "fw_version": fw_u32,
+            "fw_tuple": ver["fw_version"],
+            "fw_str": format_version_u32(fw_u32),
+            "hw_version": hw_u32,
+            "hw_tuple": ver["hw_version"],
+            "hw_str": format_version_u32(hw_u32),
+            "serial_mac": ver["bd_addr"],
+            "controller_uid": ver["controller_uid"],
         }
 
-    async def pdu_get_status(self, cll_id: int = 1) -> dict:
-        return self.ser_client.pdu_get_status(cll_id=cll_id)
+    async def get_can_state(self) -> dict:
+        return self.ser_client.pdu_get_can_state()
 
-    async def pdu_connect(
+    async def get_status(self, cll_id: int = 0, cop_id: int = 0) -> dict:
+        return self.ser_client.get_status(cll_id=cll_id, cop_id=cop_id)
+
+    async def cll_create(self, cll_id: int = 1, protocol_id: int = PDU_PROT_OBD_CAN) -> DpduFrame:
+        return self.ser_client.cll_create(cll_id=cll_id, protocol_id=protocol_id)
+
+    async def cll_connect(self, cll_id: int = 1) -> DpduFrame:
+        return self.ser_client.cll_connect(cll_id=cll_id)
+
+    async def cll_disconnect(self, cll_id: int = 1) -> DpduFrame:
+        return self.ser_client.cll_disconnect(cll_id=cll_id)
+
+    async def cll_destroy(self, cll_id: int = 1) -> DpduFrame:
+        return self.ser_client.cll_destroy(cll_id=cll_id)
+
+    async def set_filter(
         self,
-        bus_mode: int = VCI_BUS_MODE_SIM_LOOPBACK,
-        baud_khz: int = 0,
-        flags: int = 0,
-        cll_id: int = 1,
+        cll_id: int,
+        slot: int,
+        enable: bool,
+        mask_wire: int = 0,
+        pattern_wire: int = 0,
     ) -> DpduFrame:
-        return self.ser_client.pdu_connect(bus_mode=bus_mode, baud_khz=baud_khz, flags=flags, cll_id=cll_id)
-
-    async def pdu_disconnect(self, cll_id: int = 1) -> DpduFrame:
-        return self.ser_client.pdu_disconnect(cll_id=cll_id)
+        return self.ser_client.set_filter(cll_id, slot, enable, mask_wire, pattern_wire)
 
     async def pdu_set_com_param(self, param_id: int, param_val: int, cll_id: int = 1) -> DpduFrame:
         return self.ser_client.pdu_set_com_param(param_id, param_val, cll_id=cll_id)
@@ -571,8 +671,8 @@ class AsyncSerialVciAdapter:
     async def pdu_get_com_param(self, param_id: int, cll_id: int = 1) -> int:
         return self.ser_client.pdu_get_com_param(param_id, cll_id=cll_id)
 
-    async def pdu_cancel_com_primitive(self, cll_id: int = 1, cop_id: int = 0) -> DpduFrame:
-        return self.ser_client.pdu_cancel_com_primitive(cll_id=cll_id, cop_id=cop_id)
+    async def pdu_cancel_com_primitive(self, cll_id: int = 1, cop_id: int = 0xFF) -> DpduFrame:
+        return self.ser_client.cancel_com_primitive(cll_id=cll_id, cop_id=cop_id)
 
     async def pdu_start_cyclic_cop(
         self,
@@ -585,30 +685,40 @@ class AsyncSerialVciAdapter:
         cop_id = self.ser_client.alloc_cop_id()
         payload = LeanDpduSerialClient.build_start_cop_payload(
             pdu_data,
-            num_send_cycles=num_send_cycles,
-            num_recv_cycles=1,
-            cycle_time_ms=cycle_time_ms,
+            prim_type=PDU_PRIM_SENDRECV,
+            num_send=num_send_cycles,
+            num_recv=1,
+            cycle_ms=cycle_time_ms,
             can_id=can_id,
         )
-        ack = self.ser_client.send_and_recv_ack(PDU_CMD_START_COP, payload=payload, cll_id=cll_id, cop_id=cop_id)
+        ack = self.ser_client.send_and_recv_ack(
+            PDU_CMD_START_COM_PRIMITIVE,
+            payload=payload,
+            cll_id=cll_id,
+            cop_id=cop_id,
+        )
         return cop_id, ack
 
     async def pdu_start_com_primitive(
         self,
         pdu_data: bytes,
-        cop_type: int = PDU_COPT_SENDRECV,
-        flags: int = 0,
+        prim_type: int = PDU_PRIM_SENDRECV,
         timeout: float = 2.5,
         cll_id: int = 1,
         can_id: int = 0,
+        num_recv: Optional[int] = None,
     ) -> Tuple[DpduFrame, Optional[DpduFrame]]:
-        return self.ser_client.pdu_start_com_primitive(
-            pdu_data,
-            cop_type=cop_type,
-            flags=flags,
-            timeout=timeout,
+        if num_recv is None:
+            num_recv = 0 if prim_type == PDU_PRIM_SEND else 1
+        return self.ser_client.start_com_primitive(
             cll_id=cll_id,
+            pdu=pdu_data,
+            prim_type=prim_type,
+            num_send=1,
+            num_recv=num_recv,
+            cycle_ms=0,
             can_id=can_id,
+            timeout=timeout,
         )
 
     @staticmethod
@@ -621,22 +731,21 @@ async def display_vci_hardware_dashboard(vci, active_cll: int = 1):
     vbatt_mv = await vci.read_vbatt_mv()
     cable_id = await vci.get_cable_id()
     ver = await vci.get_version_info()
-    st = await vci.pdu_get_status(cll_id=active_cll)
+    st = await vci.get_status(cll_id=active_cll)
+    can_st = await vci.get_can_state()
 
     cable_desc = "SAE J1962 16-Pin OBD-II DLC" if cable_id == 0x07AA else f"Custom (0x{cable_id:04X})"
-    online_clls = [str(c) for c in range(1, 9) if st["online_mask"] & (1 << (c - 1))]
-    online_str = ", ".join(f"CLL {c}" for c in online_clls) if online_clls else "None (All Offline)"
 
     print("\n  ================ VCI HARDWARE & BATTERY DASHBOARD ================")
+    print(f"  Vendor / Serial        : {ver['vendor']} / {ver['serial']}")
     print(f"  Pin 16 Battery Voltage : {vbatt_mv / 1000.0:.2f} V ({vbatt_mv} mV)")
     print(f"  Diagnostic Cable ID    : 0x{cable_id:04X} ({cable_desc})")
     print(f"  Firmware Version       : {ver['fw_str']}")
     print(f"  Hardware Version       : {ver['hw_str']}")
-    print(f"  Factory Serial / MAC   : {ver['serial_mac']}")
-    print(f"  VCI Uptime             : {st['uptime_ms'] / 1000.0:.2f} s ({st['uptime_ms']} ms)")
-    print(f"  Active CLL Mask        : 0x{st['online_mask']:02X} ({online_str})")
-    print(f"  Locked CAN Bus Rate    : {st['baud_khz']} kbps (Mode={st['bus_mode']})")
-    print(f"  Total Commands / Errors: {st['rx_cmd_count']} RX cmds | {st['crc_err_count']} CRC errors")
+    print(f"  Bluetooth BD_ADDR      : {ver['serial_mac']}")
+    print(f"  CLL {active_cll} Status           : 0x{st['status_code']:04X} (ts={st['timestamp_us']} µs)")
+    print(f"  CAN Bus Rate / Mode    : {can_st['baud_khz']} kbps (Mode={can_st['bus_mode']}, State={can_st['bus_state']})")
+    print(f"  CAN RX / Filters       : accepted={can_st['rx_accepted']} | pass_slots={can_st['active_pass_filters']}")
     print("  ==================================================================")
 
 
@@ -716,8 +825,8 @@ async def run_cyclic_live_stream(vci, active_cll: int = 1, cycles_per_pid: int =
                 if st.status_code in (PDU_COPST_FINISHED, PDU_COPST_CANCELLED):
                     finished_cops.add(f.cop_id)
     except KeyboardInterrupt:
-        print("\n  Aborting stream via Out-of-Band CancelComPrimitive (0x05)...")
-        await vci.pdu_cancel_com_primitive(cll_id=active_cll, cop_id=0)
+        print("\n  Aborting stream via Out-of-Band CANCEL_COM_PRIMITIVE (0x31)...")
+        await vci.pdu_cancel_com_primitive(cll_id=active_cll, cop_id=0xFF)
 
     total_s = max(0.001, time.perf_counter() - t_start)
     print(
@@ -743,14 +852,16 @@ async def write_and_verify_vin_uds(vci, new_vin: str, active_cll: int = 1) -> st
 
 async def discover_and_poll_multi_cll(vci, bus_mode: int = VCI_BUS_MODE_SIM_LOOPBACK) -> List[dict]:
     """Feature 3 (Multi-ECU): Open 4 concurrent physical CLLs (ECM, TCM, ABS, BCM) and poll in parallel."""
+    _ = bus_mode
     results = []
     for cll_id, (ecu_name, req_id, resp_id) in STANDARD_ECU_PROFILES.items():
-        await vci.pdu_set_com_param(CP_BAUDRATE, 500000, cll_id=cll_id)
-        await vci.pdu_set_com_param(CP_ADDRESSING_TYPE, DPDU_ADDR_PHYSICAL, cll_id=cll_id)
-        await vci.pdu_set_com_param(CP_CAN_PHYS_REQ_ID, req_id, cll_id=cll_id)
-        await vci.pdu_set_com_param(CP_CAN_RESP_USDT_ID, resp_id, cll_id=cll_id)
-        await vci.pdu_set_com_param(CP_P3_PHYS_MS, 5, cll_id=cll_id)
-        await vci.pdu_connect(bus_mode=bus_mode, cll_id=cll_id)
+        if cll_id > 1:
+            await vci.cll_create(cll_id=cll_id, protocol_id=PDU_PROT_OBD_CAN)
+        await vci.pdu_set_com_param(CP_CAN_PHYS_REQ_ID, encode_can_id(req_id, False), cll_id=cll_id)
+        await vci.pdu_set_com_param(CP_CAN_RESP_USDT_ID, encode_can_id(resp_id, False), cll_id=cll_id)
+        await vci.pdu_set_com_param(CP_P3_PHYS, 5, cll_id=cll_id)
+        if cll_id > 1:
+            await vci.cll_connect(cll_id=cll_id)
 
     for cll_id, (ecu_name, req_id, resp_id) in STANDARD_ECU_PROFILES.items():
         _, evt = await vci.pdu_start_com_primitive(b"\x01\x0C", cll_id=cll_id)
@@ -767,27 +878,24 @@ async def discover_and_poll_multi_cll(vci, bus_mode: int = VCI_BUS_MODE_SIM_LOOP
             }
         )
 
-    # Disconnect auxiliary CLLs 2..4 while keeping CLL 1 online
     for cll_id in (2, 3, 4):
-        await vci.pdu_disconnect(cll_id=cll_id)
+        await vci.cll_destroy(cll_id=cll_id)
     return results
 
 
 async def inspect_com_params(vci, cll_id: int = 1) -> Dict[int, int]:
-    """Feature 4: Query and print all 13 ISO 22900-2 ComParams on `cll_id`."""
+    """Feature 4: Query and print core ICD v1.1 CAN ComParams on `cll_id`."""
     values: Dict[int, int] = {}
-    print(f"\n  ================ ISO 22900-2 COMPARAM TABLE (CLL {cll_id}) ================")
+    print(f"\n  ================ ICD v1.1 COMPARAM TABLE (CLL {cll_id}) ================")
     for idx, (param_id, name, unit) in enumerate(COMPARAM_CATALOG, start=1):
         val = await vci.pdu_get_com_param(param_id, cll_id=cll_id)
         values[param_id] = val
-        if param_id in (CP_CAN_PHYS_REQ_ID, CP_CAN_RESP_USDT_ID):
-            val_str = f"0x{val:X}"
+        if param_id in (CP_CAN_PHYS_REQ_ID, CP_CAN_FUNC_REQ_ID, CP_CAN_RESP_USDT_ID):
+            val_str = f"0x{val:08X}"
         elif param_id == CP_CAN_FILLER_BYTE:
             val_str = f"0x{val:02X}"
         elif param_id == CP_ST_MIN:
             val_str = format_stmin_value(val)
-        elif param_id == CP_ADDRESSING_TYPE:
-            val_str = "PHYSICAL (1)" if val == DPDU_ADDR_PHYSICAL else "FUNCTIONAL (0)"
         else:
             val_str = f"{val}"
         print(f"  {idx:2d}) [0x{param_id:04X}] {name:<20} = {val_str:<18} ({unit})")
@@ -803,20 +911,22 @@ async def run_step4_ble_verification(address: Optional[str] = None):
         peer = await ble.connect_ble(scan_timeout=8.0)
         print(f"      Connected over BLE GATT NUS to {peer}")
 
-        print("[2/8] Querying VCI Hardware Dashboard (VBATT, CableID, PDUGetVersion, Status) over BLE...")
-        st = await ble.pdu_get_status()
+        print("[2/8] Querying VCI Hardware Dashboard (VBATT, CableID, MOD_GET_VERSION, Status) over BLE...")
+        st = await ble.get_status(cll_id=0)
         vbatt_mv = await ble.read_vbatt_mv()
         cable_id = await ble.get_cable_id()
         ver = await ble.get_version_info()
         print(
             f"      VBATT={vbatt_mv / 1000.0:.2f}V ({vbatt_mv} mV), Cable=0x{cable_id:04X}, "
-            f"FW={ver['fw_str']}, Serial={ver['serial_mac']}, crc_errs={st['crc_err_count']}"
+            f"Vendor={ver['vendor']}, FW={ver['fw_str']}, Serial={ver['serial']}, status=0x{st['status_code']:04X}"
         )
-        assert st["crc_err_count"] == 0 and vbatt_mv == 12600 and cable_id == 0x07AA
+        assert vbatt_mv == 12600 and cable_id == 0x07AA and ver["vendor"] == "OpenVCI"
 
-        print("[3/8] Configuring CP_BAUDRATE=500000 bps & Opening CLL 1 over BLE...")
+        print("[3/8] Selecting SimLoopback (0xF005) & Opening CLL 1 (CREATE -> CONNECT) over BLE...")
+        assert (await ble.set_bus_mode(VCI_BUS_MODE_SIM_LOOPBACK)).status == PDU_STATUS_NOERROR
+        assert (await ble.cll_create(1, PDU_PROT_OBD_CAN)).status == PDU_STATUS_NOERROR
         await ble.pdu_set_com_param(CP_BAUDRATE, 500000, cll_id=1)
-        ack = await ble.pdu_connect(bus_mode=VCI_BUS_MODE_SIM_LOOPBACK, cll_id=1)
+        ack = await ble.cll_connect(cll_id=1)
         assert ack.status == PDU_STATUS_NOERROR
         print("      CLL 1 ONLINE (CP_BAUDRATE=500000 bps)!")
 
@@ -881,9 +991,9 @@ async def run_step4_ble_verification(address: Optional[str] = None):
         await asyncio.sleep(0.1)
         ser_check = LeanDpduSerialClient("/dev/ttyUSB0", 115200)
         try:
-            st_after = ser_check.pdu_get_status(cll_id=1)
-            assert st_after["online_mask"] == 0, f"Expected online_mask=0 after BLE disconnect, got {st_after['online_mask']}"
-            print("      BLE disconnect triggered autonomous PDUDestruct (< 100 ms) -> online_mask = 0x00!")
+            st_after = ser_check.get_status(cll_id=0)
+            assert st_after["status_code"] == PDU_CLLST_OFFLINE, f"Expected CLL_OFFLINE after BLE disconnect, got 0x{st_after['status_code']:04X}"
+            print("      BLE disconnect triggered autonomous PDUDestruct (< 100 ms) -> CLL_OFFLINE (0x8000)!")
         finally:
             ser_check.close()
         print("=== ALL 8 STEP 4 BLUETOOTH LE HARDWARE CHECKS PASSED! ===")
@@ -917,8 +1027,10 @@ async def run_interactive_scanner(
         transport_label = f"{mode_tag} ({peer})"
 
     active_cll = 1
+    await vci.set_bus_mode(bus_mode)
+    await vci.cll_create(cll_id=active_cll, protocol_id=PDU_PROT_OBD_CAN)
     await vci.pdu_set_com_param(CP_BAUDRATE, 500000, cll_id=active_cll)
-    await vci.pdu_connect(bus_mode=bus_mode, cll_id=active_cll)
+    await vci.cll_connect(cll_id=active_cll)
 
     vbatt_mv = await vci.read_vbatt_mv()
     ver = await vci.get_version_info()
@@ -937,7 +1049,7 @@ async def run_interactive_scanner(
             print("  4) Read / Write Vehicle Identity (Mode 09 VIN & Cal ID + UDS 0x2E Write VIN)")
             print("  5) Read & Clear Diagnostic Trouble Codes (Mode 03 / Mode 04)")
             print("  6) Multi-ECU / Multi-CLL Discovery & Active CLL Switcher (CLL 1..8)")
-            print("  7) Runtime ISO 22900-2 ComParam Inspector & Tuner (13 ComParams)")
+            print(f"  7) Runtime ICD v1.1 ComParam Inspector & Tuner ({len(COMPARAM_CATALOG)} ComParams)")
             print("  8) Send Custom Hex OBD-II / UDS Request (11-bit or 29-bit CAN)")
             print("  9) Update VCI Firmware (Bluetooth OTA)")
             print("  q) Disconnect & Quit")
@@ -991,35 +1103,36 @@ async def run_interactive_scanner(
                 sw = input(f"  Enter CLL ID (1..8) to switch active link [current={active_cll}, Enter to keep]: ").strip()
                 if sw.isdigit() and 1 <= int(sw) <= 8:
                     active_cll = int(sw)
-                    await vci.pdu_connect(bus_mode=bus_mode, cll_id=active_cll)
+                    await vci.cll_create(cll_id=active_cll, protocol_id=PDU_PROT_OBD_CAN)
+                    await vci.cll_connect(cll_id=active_cll)
                     print(f"  Switched active diagnostic link to CLL {active_cll} (ONLINE).")
 
             elif choice == "7":
                 await inspect_com_params(vci, cll_id=active_cll)
                 print("  Presets: [a] 11-bit Physical (0x7E0->0x7E8)  [b] 11-bit Functional (0x7DF->0x7E8)")
                 print("           [c] 29-bit Functional (0x18DB33F1)  [d] Sub-ms STmin 200 µs (0xF2)")
-                print("           [s] Set custom ComParam by index (1..13)  [Enter] Back")
+                print("           [s] Set custom ComParam by index  [Enter] Back")
                 p_cmd = input("  Select preset or action: ").strip().lower()
                 if p_cmd == "a":
-                    await vci.pdu_set_com_param(CP_ADDRESSING_TYPE, DPDU_ADDR_PHYSICAL, cll_id=active_cll)
-                    await vci.pdu_set_com_param(CP_CAN_PHYS_REQ_ID, 0x7E0, cll_id=active_cll)
-                    await vci.pdu_set_com_param(CP_CAN_RESP_USDT_ID, 0x7E8, cll_id=active_cll)
+                    await vci.pdu_set_com_param(CP_ADDRESSING_MODE, DPDU_ADDR_MODE_11B_NORMAL, cll_id=active_cll)
+                    await vci.pdu_set_com_param(CP_CAN_PHYS_REQ_ID, encode_can_id(0x7E0, False), cll_id=active_cll)
+                    await vci.pdu_set_com_param(CP_CAN_RESP_USDT_ID, encode_can_id(0x7E8, False), cll_id=active_cll)
                     print("  Applied 11-bit Physical preset (0x7E0 -> 0x7E8).")
                 elif p_cmd == "b":
-                    await vci.pdu_set_com_param(CP_ADDRESSING_TYPE, DPDU_ADDR_FUNCTIONAL, cll_id=active_cll)
-                    await vci.pdu_set_com_param(CP_CAN_PHYS_REQ_ID, 0x7DF, cll_id=active_cll)
-                    await vci.pdu_set_com_param(CP_CAN_RESP_USDT_ID, 0x7E8, cll_id=active_cll)
+                    await vci.pdu_set_com_param(CP_ADDRESSING_MODE, DPDU_ADDR_MODE_11B_NORMAL, cll_id=active_cll)
+                    await vci.pdu_set_com_param(CP_CAN_FUNC_REQ_ID, encode_can_id(0x7DF, False), cll_id=active_cll)
+                    await vci.pdu_set_com_param(CP_CAN_RESP_USDT_ID, encode_can_id(0x7E8, False), cll_id=active_cll)
                     print("  Applied 11-bit Functional preset (0x7DF -> 0x7E8).")
                 elif p_cmd == "c":
-                    await vci.pdu_set_com_param(CP_ADDRESSING_TYPE, DPDU_ADDR_FUNCTIONAL, cll_id=active_cll)
-                    await vci.pdu_set_com_param(CP_CAN_PHYS_REQ_ID, 0x18DB33F1, cll_id=active_cll)
-                    await vci.pdu_set_com_param(CP_CAN_RESP_USDT_ID, 0x18DAF110, cll_id=active_cll)
-                    print("  Applied 29-bit Extended Functional preset (0x18DB33F1 -> 0x18DAF110).")
+                    await vci.pdu_set_com_param(CP_ADDRESSING_MODE, DPDU_ADDR_MODE_29B_NORMAL_FIXED, cll_id=active_cll)
+                    await vci.pdu_set_com_param(CP_CAN_PHYS_REQ_ID, encode_can_id(0x18DB33F1, True), cll_id=active_cll)
+                    await vci.pdu_set_com_param(CP_CAN_RESP_USDT_ID, encode_can_id(0x18DAF110, True), cll_id=active_cll)
+                    print("  Applied 29-bit Extended Functional preset (0x98DB33F1 -> 0x98DAF110).")
                 elif p_cmd == "d":
                     await vci.pdu_set_com_param(CP_ST_MIN, 0xF2, cll_id=active_cll)
                     print("  Applied Sub-ms STmin = 0xF2 (200 µs).")
                 elif p_cmd == "s":
-                    idx_s = input("  Enter ComParam index (1..13): ").strip()
+                    idx_s = input(f"  Enter ComParam index (1..{len(COMPARAM_CATALOG)}): ").strip()
                     val_s = input("  Enter new value (decimal or 0x hex): ").strip()
                     if idx_s.isdigit() and 1 <= int(idx_s) <= len(COMPARAM_CATALOG) and val_s:
                         param_id, p_name, _ = COMPARAM_CATALOG[int(idx_s) - 1]
@@ -1059,8 +1172,8 @@ async def run_interactive_scanner(
                     print(f"  [OTA] Invalid firmware file: {exc}")
                     continue
 
-                print("  [OTA] Disconnecting all active OBD-II CLLs before entering Update Mode...")
-                await vci.pdu_disconnect(cll_id=0)
+                print("  [OTA] Destroying active OBD-II CLL before entering Update Mode...")
+                await vci.cll_destroy(cll_id=active_cll)
                 ota_res = await run_firmware_update(
                     bin_path=fw_path,
                     transport=transport if transport != "serial" else "auto",
@@ -1076,7 +1189,7 @@ async def run_interactive_scanner(
                 break
 
             elif choice == "q":
-                await vci.pdu_disconnect(cll_id=0)
+                await vci.cll_destroy(cll_id=active_cll)
                 break
     finally:
         await vci.close()
@@ -1086,15 +1199,17 @@ async def run_serial_scanner_verification(serial_port: str = "/dev/ttyUSB0"):
     print("=== Serial Scanner Verification: Exercising All Interactive Scanner Features over USB-UART0 ===")
     vci = AsyncSerialVciAdapter(serial_port, 115200)
     try:
+        await vci.set_bus_mode(VCI_BUS_MODE_SIM_LOOPBACK)
+        await vci.cll_create(cll_id=1, protocol_id=PDU_PROT_OBD_CAN)
         await vci.pdu_set_com_param(CP_BAUDRATE, 500000, cll_id=1)
-        await vci.pdu_connect(bus_mode=VCI_BUS_MODE_SIM_LOOPBACK, cll_id=1)
+        await vci.cll_connect(cll_id=1)
         await display_vci_hardware_dashboard(vci, active_cll=1)
         await display_telemetry_snapshot_and_pids(vci, active_cll=1)
         await inspect_com_params(vci, cll_id=1)
         await run_cyclic_live_stream(vci, active_cll=1, cycles_per_pid=4, cycle_time_ms=25)
         ecus = await discover_and_poll_multi_cll(vci, bus_mode=VCI_BUS_MODE_SIM_LOOPBACK)
         assert len(ecus) == 4
-        await vci.pdu_disconnect(cll_id=0)
+        await vci.cll_destroy(cll_id=1)
         print("=== ALL SERIAL SCANNER FEATURES VERIFIED! ===")
     finally:
         await vci.close()
@@ -1134,12 +1249,14 @@ def main():
                 print(f"Connected ({used}): {peer}")
                 ver = await vci.get_version_info()
                 vbatt = await vci.read_vbatt_mv()
-                await vci.pdu_connect(bus_mode=VCI_BUS_MODE_SIM_LOOPBACK, cll_id=1)
+                await vci.set_bus_mode(VCI_BUS_MODE_SIM_LOOPBACK)
+                await vci.cll_create(cll_id=1, protocol_id=PDU_PROT_OBD_CAN)
+                await vci.cll_connect(cll_id=1)
                 _, evt = await vci.pdu_start_com_primitive(b"\x01\x0C", cll_id=1)
                 res = vci.parse_result_event(evt)
                 rpm = ((res.pdu[2] << 8) | res.pdu[3]) / 4.0
                 print(f"FW={format_version_u32(ver['fw_version'])}, VBATT={vbatt} mV, RPM={rpm:.1f}")
-                await vci.pdu_disconnect(cll_id=0)
+                await vci.cll_destroy(cll_id=1)
             finally:
                 await vci.close()
         asyncio.run(_verify_btc())

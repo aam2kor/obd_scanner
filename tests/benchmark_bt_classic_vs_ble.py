@@ -22,9 +22,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "pc_app"))
 
 from dpdu_client import (
-    PDU_CMD_START_COP,
-    PDU_COPT_SENDRECV,
+    PDU_IOCTL_READ_VBATT,
     PDU_IT_RESULT,
+    PDU_PROT_OBD_CAN,
     VCI_BUS_MODE_SIM_LOOPBACK,
 )
 from bt_classic_client import LeanDpduBtClassicClient, connect_vci_auto
@@ -71,7 +71,9 @@ async def benchmark_transport(transport: str) -> Dict[str, float]:
         _ver = await vci.get_version_info()
         metrics["ioctl_ms"] = (time.perf_counter() - t_io0) * 1000.0
 
-        await vci.pdu_connect(bus_mode=VCI_BUS_MODE_SIM_LOOPBACK, cll_id=1)
+        await vci.set_bus_mode(VCI_BUS_MODE_SIM_LOOPBACK)
+        await vci.cll_create(cll_id=1, protocol_id=PDU_PROT_OBD_CAN)
+        await vci.cll_connect(cll_id=1)
 
         # 2. Single-Frame OBD-II Request-Response RTT (01 0C RPM, 50 iterations)
         sf_rtts: List[float] = []
@@ -115,7 +117,7 @@ async def benchmark_transport(transport: str) -> Dict[str, float]:
         t_burst0 = time.perf_counter()
         burst_wire_bytes = 0
         for _ in range(60):
-            ack = await vci.pdu_ioctl(0x0002)  # PDU_IOCTL_READ_VBATT
+            ack = await vci.mod_ioctl(PDU_IOCTL_READ_VBATT)
             burst_wire_bytes += 12 + len(ack.payload) + 10
         burst_s = time.perf_counter() - t_burst0
         metrics["ioctl_burst_rate"] = 60.0 / burst_s
@@ -133,7 +135,7 @@ async def benchmark_transport(transport: str) -> Dict[str, float]:
         metrics["cyclic_pids_per_s"] = rx_cnt / cyc_s if cyc_s > 0 else 0.0
         print(f"  [Cyclic Stream] {rx_cnt} frames in {cyc_s*1000:.1f}ms ({metrics['cyclic_pids_per_s']:.1f} PIDs/s)")
 
-        await vci.pdu_disconnect(cll_id=0)
+        await vci.cll_destroy(cll_id=1)
     finally:
         await vci.close()
 

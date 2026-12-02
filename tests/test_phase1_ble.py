@@ -19,7 +19,12 @@ from typing import Dict, List, Optional, Tuple
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "pc_app"))
 from bleak import BleakClient, BleakScanner
 from obd_scanner_app import LeanDpduBleClient, ensure_bluez_just_works_agent
-from dpdu_client import LeanDpduSerialClient
+from dpdu_client import (
+    CP_BAUDRATE,
+    LeanDpduSerialClient,
+    PDU_STATUS_NOERROR,
+    VCI_BUS_MODE_SIM_LOOPBACK,
+)
 
 DIS_SERVICE_UUID = "0000180a-0000-1000-8000-00805f9b34fb"
 DIS_MANUFACTURER_UUID = "00002a29-0000-1000-8000-00805f9b34fb"
@@ -196,10 +201,12 @@ async def run_tests():
 
     print("Executing TC-P1-06: Encrypted D-PDU Communication Regression Check...")
     try:
-        # Open CLL 1 with CP_BAUDRATE = 500k
-        await ble_client.pdu_set_com_param(0x0001, 500000, cll_id=1)
-        ack_connect = await ble_client.pdu_connect(bus_mode=0, cll_id=1)
-        cll_online = ack_connect.status == 0
+        # Open CLL 1 in loopback mode with CP_BAUDRATE = 500k
+        await ble_client.set_bus_mode(VCI_BUS_MODE_SIM_LOOPBACK)
+        await ble_client.cll_create(cll_id=1)
+        await ble_client.pdu_set_com_param(CP_BAUDRATE, 500000, cll_id=1)
+        ack_connect = await ble_client.cll_connect(cll_id=1)
+        cll_online = ack_connect.status == PDU_STATUS_NOERROR
 
         # Read Mode 01 PID 0C (Engine RPM)
         _, evt_rpm = await ble_client.pdu_start_com_primitive(b"\x01\x0C", cll_id=1)
@@ -207,7 +214,7 @@ async def run_tests():
         rpm_val = ((res_rpm.pdu[2] * 256) + res_rpm.pdu[3]) / 4.0 if len(res_rpm.pdu) >= 4 else 0.0
 
         # Destruct and close
-        await ble_client.pdu_disconnect(cll_id=1)
+        await ble_client.cll_destroy(cll_id=1)
         passed_06 = cll_online and len(res_rpm.pdu) >= 4 and rpm_val > 0
         record_result(
             "TC-P1-06",

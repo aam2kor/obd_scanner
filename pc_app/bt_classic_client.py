@@ -15,7 +15,7 @@ from typing import Optional, Tuple
 
 from dpdu_client import (
     DpduFrame,
-    PDU_CMD_CANCEL_COP,
+    PDU_CMD_START_COM_PRIMITIVE,
     PDU_EVT_CMD_ACK,
 )
 from obd_scanner_app import (
@@ -236,11 +236,11 @@ class LeanDpduBtClassicClient(LeanDpduBleClient):
         self,
         msg_type: int,
         payload: bytes = b"",
-        cll_id: int = 1,
+        cll_id: int = 0,
         cop_id: int = 0,
         timeout: float = 2.0,
     ) -> DpduFrame:
-        if msg_type != PDU_CMD_CANCEL_COP and cop_id == 0:
+        if msg_type == PDU_CMD_START_COM_PRIMITIVE and cop_id == 0:
             cop_id = self.alloc_cop_id()
         req = DpduFrame(msg_type=msg_type, cll_id=cll_id, cop_id=cop_id, status=0, payload=payload)
         encoded = req.encode()
@@ -251,9 +251,14 @@ class LeanDpduBtClassicClient(LeanDpduBleClient):
             f = await self.recv_frame(timeout=max(0.05, deadline - time.time()))
             if f.msg_type == PDU_EVT_CMD_ACK and f.cll_id == cll_id and f.cop_id == cop_id:
                 self._deferred = skipped + self._deferred
+                if len(f.payload) < 1 or f.payload[0] != msg_type:
+                    echo = f.payload[0] if f.payload else None
+                    raise ValueError(
+                        f"ICD v1.1 ACK Echo_Msg_Type mismatch over BT Classic: expected 0x{msg_type:02X}, got {echo}"
+                    )
                 return f
             skipped.append(f)
-        raise TimeoutError("Timed out waiting for 0x80 synchronous Command ACK over BT Classic SPP")
+        raise TimeoutError(f"Timed out waiting for 0x80 ACK (msg_type=0x{msg_type:02X}) over BT Classic SPP")
 
 
 async def connect_vci_auto(

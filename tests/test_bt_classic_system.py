@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "pc_app"))
 from bleak import BleakScanner
 from dpdu_client import (
     LeanDpduSerialClient,
+    PDU_CLLST_OFFLINE,
     PDU_IT_RESULT,
     VCI_BUS_MODE_SIM_LOOPBACK,
 )
@@ -128,7 +129,9 @@ class BtClassicSystemTestSuite:
             peer_desc = await btc.connect_bt_classic(scan_timeout=6.0)
             ver = await btc.get_version_info()
             vbatt = await btc.read_vbatt_mv()
-            await btc.pdu_connect(bus_mode=VCI_BUS_MODE_SIM_LOOPBACK, cll_id=1)
+            await btc.set_bus_mode(VCI_BUS_MODE_SIM_LOOPBACK)
+            await btc.cll_create(cll_id=1)
+            await btc.cll_connect(cll_id=1)
 
             _, evt_rpm = await btc.pdu_start_com_primitive(b"\x01\x0C", cll_id=1)
             res_rpm = btc.parse_result_event(evt_rpm)
@@ -231,17 +234,17 @@ class BtClassicSystemTestSuite:
             await asyncio.sleep(0.15)
             ser_chk = LeanDpduSerialClient("/dev/ttyUSB0", 115200)
             try:
-                st = ser_chk.pdu_get_status(cll_id=1)
-                online_mask = st["online_mask"]
+                st = ser_chk.get_status(cll_id=0)
+                status_code = st["status_code"]
             finally:
                 ser_chk.close()
 
-            sniff_ok = (sniff_after > sniff_before) and (wake_cnt >= 1) and (online_mask == 0)
+            sniff_ok = (sniff_after > sniff_before) and (wake_cnt >= 1) and (status_code == PDU_CLLST_OFFLINE)
             self.record(
                 "TC-BTC-08",
                 "10s Sniff Mode Entry/Wakeup & Autonomous Safe Abort on Disconnect (SYS-026)",
                 sniff_ok,
-                f"sniff_entries={sniff_before}->{sniff_after}, wake_count={wake_cnt}, wake_RTT={wake_rtt_ms:.2f}ms, post_disconnect_online_mask=0x{online_mask:02X}",
+                f"sniff_entries={sniff_before}->{sniff_after}, wake_count={wake_cnt}, wake_RTT={wake_rtt_ms:.2f}ms, post_disconnect_status=0x{status_code:04X}",
             )
         finally:
             await btc.close()

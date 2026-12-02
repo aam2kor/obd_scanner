@@ -2,7 +2,7 @@
 """
 pc_app/vci_ota.py — Shared Async Wireless Bluetooth OTA Firmware Updater Engine.
 
-Implements the host side of the ESP32-OBD-VCI vendor OTA protocol (opcodes 0x10..0x13)
+Implements the host side of the ESP32-OBD-VCI ICD v1.1 FOTA protocol (opcodes 0x70..0x73)
 over encrypted Bluetooth Classic SPP (preferred) and Bluetooth LE GATT NUS (fallback).
 """
 
@@ -17,14 +17,16 @@ from typing import Callable, Optional, Tuple
 
 from dpdu_client import (
     DpduFrame,
-    PDU_CMD_OTA_ABORT,
-    PDU_CMD_OTA_BEGIN,
-    PDU_CMD_OTA_COMMIT,
-    PDU_CMD_OTA_DATA,
-    PDU_ERR_CRC_MISMATCH,
+    PDU_CMD_FOTA_ABORT,
+    PDU_CMD_FOTA_BEGIN,
+    PDU_CMD_FOTA_DATA,
+    PDU_CMD_FOTA_VERIFY,
+    PDU_ERR_EVT_RX_ERROR,
     PDU_EVT_CMD_ACK,
     PDU_IT_ERROR,
     PDU_STATUS_NOERROR,
+    VCI_OTA_ECDSA_SIG_LEN,
+    ack_payload,
     format_status_code,
 )
 from obd_scanner_app import (
@@ -174,15 +176,15 @@ async def send_ota_command(
     timeout: float = OTA_DATA_TIMEOUT_S,
     max_retries: int = 0,
 ) -> DpduFrame:
-    """Send an OTA command (CLL_ID=0x00) and wait for its synchronous 0x80 ACK.
+    """Send an ICD v1.1 FOTA command (CLL_ID=0x00, COP_ID=0x00) and wait for its 0x80 ACK.
 
-    Retries up to `max_retries` times on transport timeout or VCI CRC error (0x83).
+    Validates Echo_Msg_Type == msg_type on every 0x80 ACK and retries up to `max_retries`
+    times on transport timeout or VCI RX framing/CRC error (0x83, 0x9002).
     """
     last_err: Optional[Exception] = None
 
     for attempt in range(max_retries + 1):
-        cop_id = client.alloc_cop_id()
-        req = DpduFrame(msg_type=msg_type, cll_id=0, cop_id=cop_id, status=0, payload=payload)
+        req = DpduFrame(msg_type=msg_type, cll_id=0, cop_id=0, status=0, payload=payload)
         encoded = req.encode()
 
         await _write_wire_frame(client, encoded)
@@ -195,34 +197,39 @@ async def send_ota_command(
                 frame = await client.recv_frame(timeout=remaining)
             except asyncio.TimeoutError:
                 last_err = TimeoutError(
-                    f"Timed out waiting for 0x80 ACK to OTA cmd 0x{msg_type:02X} "
+                    f"Timed out waiting for 0x80 ACK to FOTA cmd 0x{msg_type:02X} "
                     f"(attempt {attempt + 1}/{max_retries + 1})"
                 )
                 break
 
-            if frame.msg_type == PDU_EVT_CMD_ACK and frame.cll_id == 0 and frame.cop_id == cop_id:
+            if frame.msg_type == PDU_EVT_CMD_ACK and frame.cll_id == 0 and frame.cop_id == 0:
+                if len(frame.payload) < 1 or frame.payload[0] != msg_type:
+                    echo = frame.payload[0] if frame.payload else None
+                    raise ValueError(
+                        f"ICD v1.1 FOTA ACK Echo_Msg_Type mismatch: expected 0x{msg_type:02X}, got {echo}"
+                    )
                 return frame
 
             if frame.msg_type == PDU_IT_ERROR and len(frame.payload) >= 8:
-                _, _err_code, subcode = struct.unpack("<IHH", frame.payload[:8])
-                if subcode == PDU_ERR_CRC_MISMATCH:
+                _, err_code, _subcode = struct.unpack("<IHH", frame.payload[:8])
+                if err_code == PDU_ERR_EVT_RX_ERROR:
                     last_err = RuntimeError(
-                        f"VCI reported CRC mismatch for OTA cmd 0x{msg_type:02X} "
+                        f"VCI reported RX/CRC error for FOTA cmd 0x{msg_type:02X} "
                         f"(attempt {attempt + 1}/{max_retries + 1})"
                     )
                     crc_retry = True
                     break
 
         if not crc_retry and last_err is None:
-            last_err = TimeoutError(f"Timed out waiting for 0x80 ACK to OTA cmd 0x{msg_type:02X}")
+            last_err = TimeoutError(f"Timed out waiting for 0x80 ACK to FOTA cmd 0x{msg_type:02X}")
 
-    raise last_err or TimeoutError(f"OTA cmd 0x{msg_type:02X} failed after retries")
+    raise last_err or TimeoutError(f"FOTA cmd 0x{msg_type:02X} failed after retries")
 
 
 async def _best_effort_abort(client) -> None:
-    """Send PDU_CMD_OTA_ABORT ignoring transport errors."""
+    """Send PDU_CMD_FOTA_ABORT (0x73) ignoring transport errors."""
     try:
-        await send_ota_command(client, PDU_CMD_OTA_ABORT, b"", timeout=OTA_ABORT_TIMEOUT_S, max_retries=0)
+        await send_ota_command(client, PDU_CMD_FOTA_ABORT, b"", timeout=OTA_ABORT_TIMEOUT_S, max_retries=0)
     except Exception:
         pass
 
@@ -319,25 +326,26 @@ async def _query_pre_version(client) -> Optional[int]:
         return None
 
 
-async def _ota_begin(client, total_size: int, sha256_digest: bytes) -> Tuple[int, int]:
-    """Send PDU_CMD_OTA_BEGIN and return negotiated (max_chunk_size, slot_size)."""
-    begin_payload = struct.pack("<I", total_size) + sha256_digest
+async def _ota_begin(client, total_size: int, svn: int = 0) -> Tuple[int, int]:
+    """Send ICD v1.1 FOTA_BEGIN (0x70): [Image_Size(4B) | SVN(2B)] -> [Max_Chunk(2B) | Slot_Size(4B)]."""
+    begin_payload = struct.pack("<IH", total_size, svn)
     ack = await send_ota_command(
         client,
-        PDU_CMD_OTA_BEGIN,
+        PDU_CMD_FOTA_BEGIN,
         payload=begin_payload,
         timeout=OTA_BEGIN_TIMEOUT_S,
         max_retries=0,
     )
     if ack.status != PDU_STATUS_NOERROR:
         raise _OtaTransferError(
-            f"VCI rejected OTA_BEGIN: {format_status_code(ack.status)}"
+            f"VCI rejected FOTA_BEGIN: {format_status_code(ack.status)}"
         )
-    if len(ack.payload) < 6:
+    data = ack_payload(ack)
+    if len(data) < 6:
         raise _OtaTransferError(
-            f"Malformed OTA_BEGIN ACK payload ({len(ack.payload)} bytes)"
+            f"Malformed FOTA_BEGIN ACK payload ({len(data)} bytes)"
         )
-    max_chunk_size, slot_size = struct.unpack("<HI", ack.payload[:6])
+    max_chunk_size, slot_size = struct.unpack("<HI", data[:6])
     if max_chunk_size == 0:
         raise _OtaTransferError("VCI negotiated invalid max_chunk_size=0")
     return max_chunk_size, slot_size
@@ -350,7 +358,7 @@ async def _ota_stream_chunks(
     xfer_start: float,
     progress_cb: Optional[Callable[[int, int, float], None]],
 ) -> int:
-    """Stream firmware bytes sequentially via PDU_CMD_OTA_DATA with progress reporting."""
+    """Stream firmware bytes sequentially via ICD v1.1 FOTA_DATA (0x71) with progress reporting."""
     total_size = len(fw_bytes)
     bytes_sent = 0
     last_progress_ts = 0.0
@@ -360,24 +368,25 @@ async def _ota_stream_chunks(
         data_payload = struct.pack("<I", bytes_sent) + chunk
         ack = await send_ota_command(
             client,
-            PDU_CMD_OTA_DATA,
+            PDU_CMD_FOTA_DATA,
             payload=data_payload,
             timeout=OTA_DATA_TIMEOUT_S,
             max_retries=OTA_DATA_MAX_RETRIES,
         )
         if ack.status != PDU_STATUS_NOERROR:
             raise _OtaTransferError(
-                f"VCI rejected OTA_DATA at offset {bytes_sent}: {format_status_code(ack.status)}",
+                f"VCI rejected FOTA_DATA at offset {bytes_sent}: {format_status_code(ack.status)}",
                 bytes_sent=bytes_sent,
                 need_abort=True,
             )
-        if len(ack.payload) < 4:
+        data = ack_payload(ack)
+        if len(data) < 4:
             raise _OtaTransferError(
-                f"Malformed OTA_DATA ACK payload ({len(ack.payload)} bytes)",
+                f"Malformed FOTA_DATA ACK payload ({len(data)} bytes)",
                 bytes_sent=bytes_sent,
                 need_abort=True,
             )
-        next_offset = struct.unpack("<I", ack.payload[:4])[0]
+        next_offset = struct.unpack("<I", data[:4])[0]
         expected_next = bytes_sent + len(chunk)
         if next_offset != expected_next:
             raise _OtaTransferError(
@@ -402,19 +411,20 @@ async def _ota_stream_chunks(
     return bytes_sent
 
 
-async def _ota_commit(client, bytes_sent: int) -> None:
-    """Send PDU_CMD_OTA_COMMIT and verify VCI acceptance."""
+async def _ota_verify(client, sha256_digest: bytes, bytes_sent: int) -> None:
+    """Send ICD v1.1 FOTA_VERIFY (0x72): [ECDSA_Sig(64B zero placeholder) | SHA256(32B)]."""
     print("[OTA] Verifying SHA-256 & ESP32 image on VCI...")
+    verify_payload = (b"\x00" * VCI_OTA_ECDSA_SIG_LEN) + sha256_digest
     ack = await send_ota_command(
         client,
-        PDU_CMD_OTA_COMMIT,
-        payload=b"",
+        PDU_CMD_FOTA_VERIFY,
+        payload=verify_payload,
         timeout=OTA_COMMIT_TIMEOUT_S,
         max_retries=0,
     )
     if ack.status != PDU_STATUS_NOERROR:
         raise _OtaTransferError(
-            f"VCI rejected OTA_COMMIT: {format_status_code(ack.status)}",
+            f"VCI rejected FOTA_VERIFY: {format_status_code(ack.status)}",
             bytes_sent=bytes_sent,
             need_abort=False,
         )
@@ -470,7 +480,7 @@ async def run_firmware_update(
 
     try:
         pre_fw_ver = await _query_pre_version(client)
-        max_chunk_size, slot_size = await _ota_begin(client, total_size, sha256_digest)
+        max_chunk_size, slot_size = await _ota_begin(client, total_size, svn=0)
         ota_started = True
         print(
             f"[OTA] Session opened : max_chunk={max_chunk_size} B | "
@@ -479,7 +489,7 @@ async def run_firmware_update(
 
         xfer_start = time.monotonic()
         bytes_sent = await _ota_stream_chunks(client, fw_bytes, max_chunk_size, xfer_start, progress_cb)
-        await _ota_commit(client, bytes_sent)
+        await _ota_verify(client, sha256_digest, bytes_sent)
         ota_started = False
 
         xfer_elapsed = time.monotonic() - xfer_start

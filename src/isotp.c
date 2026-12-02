@@ -1,7 +1,7 @@
 /**
  * @file isotp.c
  * @brief Layer 3: ISO 15765-2 (ISO-TP) Transport Layer with 3x 4,095B Multi-Frame RX Pool,
- *        per-CLL 8B Single-Frame Buffer, and 100 us STmin resolution.
+ *        per-CLL 8B Single-Frame Buffer, explicit IDE propagation, and 100 us STmin resolution.
  */
 
 #include "isotp.h"
@@ -25,6 +25,17 @@
 #define ISOTP_CF_HDR_LEN        1U
 #define ISOTP_TX_TIMEOUT_MS     20U
 
+#define ISOTP_OBD11_FUNC_REQ    0x000007DFUL
+#define ISOTP_OBD11_PHYS_MIN    0x000007E0UL
+#define ISOTP_OBD11_PHYS_MAX    0x000007E7UL
+#define ISOTP_OBD11_RESP_MIN    0x000007E8UL
+#define ISOTP_OBD11_RESP_MAX    0x000007EFUL
+#define ISOTP_OBD29_FUNC_REQ    0x18DB33F1UL
+#define ISOTP_OBD29_PHYS_BASE   0x18DA00F1UL
+#define ISOTP_OBD29_PHYS_MASK   0xFFFF00FFUL
+#define ISOTP_OBD29_RESP_BASE   0x18DAF100UL
+#define ISOTP_OBD29_RESP_MASK   0xFFFFFF00UL
+
 /* Shared Pool of 3x 4,095-Byte Multi-Frame Assembly Buffers (12.3 KB total in .bss) */
 static isotp_mf_buf_t s_mf_pool[VCI_MF_POOL_COUNT];
 
@@ -34,6 +45,7 @@ void isotp_mf_pool_reset_all(void)
         s_mf_pool[i].in_use       = false;
         s_mf_pool[i].owner_cll_id = 0U;
         s_mf_pool[i].rx_can_id    = 0U;
+        s_mf_pool[i].rx_is_extd   = false;
         s_mf_pool[i].total_len    = 0U;
         s_mf_pool[i].offset       = 0U;
     }
@@ -55,11 +67,13 @@ void isotp_mf_pool_release_cll(uint8_t cll_id)
     }
 }
 
-static isotp_mf_buf_t *alloc_mf_buf(uint8_t cll_id, uint32_t rx_can_id)
+static isotp_mf_buf_t *alloc_mf_buf(uint8_t cll_id, uint32_t rx_can_id, bool rx_is_extd)
 {
     /* Reuse existing slot if the same ECU restarted a First Frame */
     for (uint8_t i = 0U; i < VCI_MF_POOL_COUNT; i++) {
-        if (s_mf_pool[i].in_use && s_mf_pool[i].rx_can_id == rx_can_id) {
+        if (s_mf_pool[i].in_use &&
+            s_mf_pool[i].rx_can_id == rx_can_id &&
+            s_mf_pool[i].rx_is_extd == rx_is_extd) {
             s_mf_pool[i].owner_cll_id = cll_id;
             return &s_mf_pool[i];
         }
@@ -70,18 +84,20 @@ static isotp_mf_buf_t *alloc_mf_buf(uint8_t cll_id, uint32_t rx_can_id)
             s_mf_pool[i].in_use       = true;
             s_mf_pool[i].owner_cll_id = cll_id;
             s_mf_pool[i].rx_can_id    = rx_can_id;
+            s_mf_pool[i].rx_is_extd   = rx_is_extd;
             return &s_mf_pool[i];
         }
     }
     return NULL;
 }
 
-static isotp_mf_buf_t *find_active_mf_buf(uint8_t cll_id, uint32_t rx_can_id)
+static isotp_mf_buf_t *find_active_mf_buf(uint8_t cll_id, uint32_t rx_can_id, bool rx_is_extd)
 {
     for (uint8_t i = 0U; i < VCI_MF_POOL_COUNT; i++) {
         if (s_mf_pool[i].in_use &&
             s_mf_pool[i].owner_cll_id == cll_id &&
-            s_mf_pool[i].rx_can_id == rx_can_id) {
+            s_mf_pool[i].rx_can_id == rx_can_id &&
+            s_mf_pool[i].rx_is_extd == rx_is_extd) {
             return &s_mf_pool[i];
         }
     }
@@ -99,45 +115,56 @@ uint32_t isotp_stmin_to_us(uint8_t stmin)
     return 127000UL; /* ISO 15765-2 fallback for reserved values */
 }
 
-static bool is_matching_resp_id(uint32_t rx_id, const isotp_config_t *cfg)
+static bool is_matching_resp_id(uint32_t rx_id, bool rx_is_extd, const isotp_config_t *cfg)
 {
-    if (rx_id == cfg->can_resp_id) {
+    if (rx_is_extd == cfg->resp_is_extd && rx_id == cfg->can_resp_id) {
         return true;
     }
 
-    /* When CP_ADDRESSING_TYPE == FUNCTIONAL (0) or req_id is 0x7DF / 0x18DB33F1, accept OBD-II ECUs */
-    if (cfg->addressing_type == 0U || cfg->can_req_id == 0x7DFU || cfg->can_req_id == 0x18DB33F1U) {
-        if (cfg->can_req_id == 0x7DFU && rx_id >= 0x7E8U && rx_id <= 0x7EFU) {
+    if (!cfg->req_is_extd && !rx_is_extd) {
+        if ((cfg->is_functional_req || cfg->can_req_id == ISOTP_OBD11_FUNC_REQ) &&
+            rx_id >= ISOTP_OBD11_RESP_MIN && rx_id <= ISOTP_OBD11_RESP_MAX) {
             return true;
         }
-        if (cfg->can_req_id == 0x18DB33F1U && (rx_id & 0xFFFFFF00U) == 0x18DAF100U) {
+        if (cfg->can_req_id >= ISOTP_OBD11_PHYS_MIN && cfg->can_req_id <= ISOTP_OBD11_PHYS_MAX &&
+            rx_id == (cfg->can_req_id + 8U)) {
             return true;
         }
     }
 
-    /* Also match standard physical OBD-II pair (0x7E0..0x7E7 -> 0x7E8..0x7EF) if req_id was overridden */
-    if (cfg->can_req_id >= 0x7E0U && cfg->can_req_id <= 0x7E7U && rx_id == (cfg->can_req_id + 8U)) {
-        return true;
-    }
-    if ((cfg->can_req_id & 0xFFFF00FFU) == 0x18DA00F1U) {
-        uint32_t ecu_sa = (cfg->can_req_id >> 8) & 0xFFU;
-        if (rx_id == (0x18DAF100U | ecu_sa)) {
+    if (cfg->req_is_extd && rx_is_extd) {
+        if ((cfg->is_functional_req || cfg->can_req_id == ISOTP_OBD29_FUNC_REQ) &&
+            (rx_id & ISOTP_OBD29_RESP_MASK) == ISOTP_OBD29_RESP_BASE) {
             return true;
         }
+        if ((cfg->can_req_id & ISOTP_OBD29_PHYS_MASK) == ISOTP_OBD29_PHYS_BASE) {
+            uint32_t ecu_sa = (cfg->can_req_id >> 8) & 0xFFU;
+            if (rx_id == (ISOTP_OBD29_RESP_BASE | ecu_sa)) {
+                return true;
+            }
+        }
     }
+
     return false;
 }
 
-static uint32_t derive_fc_tx_can_id(uint32_t rx_resp_id, const isotp_config_t *cfg)
+static uint32_t derive_fc_tx_can_id(
+    uint32_t rx_resp_id,
+    bool rx_is_extd,
+    const isotp_config_t *cfg,
+    bool *out_fc_is_extd)
 {
     /* Per ISO 15765-4: Flow Control must always be sent to the physical ECU CAN ID */
-    if (rx_resp_id >= 0x7E8U && rx_resp_id <= 0x7EFU) {
+    if (!rx_is_extd && rx_resp_id >= ISOTP_OBD11_RESP_MIN && rx_resp_id <= ISOTP_OBD11_RESP_MAX) {
+        *out_fc_is_extd = false;
         return rx_resp_id - 8U;
     }
-    if ((rx_resp_id & 0xFFFFFF00U) == 0x18DAF100U) {
+    if (rx_is_extd && (rx_resp_id & ISOTP_OBD29_RESP_MASK) == ISOTP_OBD29_RESP_BASE) {
         uint32_t ecu_sa = rx_resp_id & 0xFFU;
-        return 0x18DA00F1U | (ecu_sa << 8);
+        *out_fc_is_extd = true;
+        return ISOTP_OBD29_PHYS_BASE | (ecu_sa << 8);
     }
+    *out_fc_is_extd = cfg->req_is_extd;
     return cfg->can_req_id;
 }
 
@@ -148,17 +175,17 @@ static uint8_t resolve_frame_dlc(uint8_t used_bytes, uint8_t filler_byte_handlin
 
 static esp_err_t send_fc_frame(
     uint32_t fc_tx_id,
+    bool fc_tx_is_extd,
     uint8_t fs,
     uint8_t bs,
     uint8_t stmin,
     uint8_t filler_byte,
-    uint8_t filler_byte_handling
-)
+    uint8_t filler_byte_handling)
 {
     uint8_t dlc = resolve_frame_dlc(ISOTP_FC_MIN_DLC, filler_byte_handling);
     vci_can_frame_t fc = {
         .id      = fc_tx_id,
-        .is_extd = (fc_tx_id > 0x7FFU),
+        .is_extd = fc_tx_is_extd,
         .is_rtr  = false,
         .dlc     = dlc,
     };
@@ -178,6 +205,7 @@ void isotp_rx_init(isotp_rx_ctx_t *ctx, uint8_t *cll_sf_buf)
         ctx->active_mf     = NULL;
         ctx->in_progress   = false;
         ctx->rx_can_id     = 0U;
+        ctx->rx_is_extd    = false;
         ctx->total_len     = 0U;
         ctx->completed_pdu = NULL;
     }
@@ -200,8 +228,7 @@ void isotp_rx_release(isotp_rx_ctx_t *ctx)
 esp_err_t isotp_send_pdu(
     const isotp_config_t *cfg,
     const uint8_t *pdu,
-    uint16_t pdu_len
-)
+    uint16_t pdu_len)
 {
     if (cfg == NULL || pdu == NULL || pdu_len == 0U || pdu_len > ISOTP_MAX_PDU_LEN) {
         return ESP_ERR_INVALID_ARG;
@@ -212,7 +239,7 @@ esp_err_t isotp_send_pdu(
         uint8_t used_len = (uint8_t)(ISOTP_SF_HDR_LEN + pdu_len);
         vci_can_frame_t sf = {
             .id      = cfg->can_req_id,
-            .is_extd = (cfg->can_req_id > 0x7FFU),
+            .is_extd = cfg->req_is_extd,
             .is_rtr  = false,
             .dlc     = resolve_frame_dlc(used_len, cfg->filler_byte_handling),
         };
@@ -227,7 +254,7 @@ esp_err_t isotp_send_pdu(
     /* 2. Multi-Frame TX (8..4095 bytes): Send First Frame (FF) */
     vci_can_frame_t ff = {
         .id      = cfg->can_req_id,
-        .is_extd = (cfg->can_req_id > 0x7FFU),
+        .is_extd = cfg->req_is_extd,
         .is_rtr  = false,
         .dlc     = VCI_CAN_MAX_DLC,
     };
@@ -245,7 +272,7 @@ esp_err_t isotp_send_pdu(
     uint8_t  bs_rem = 0U;
     uint8_t  stmin = 0U;
     bool     need_fc = true;
-    uint32_t n_bs_ms = (cfg->n_bs_ms > 0U) ? cfg->n_bs_ms : 1000U;
+    uint32_t n_bs_ms = (cfg->n_bs_ms > 0U) ? cfg->n_bs_ms : 75U;
 
     while (offset < pdu_len) {
         if (need_fc) {
@@ -255,7 +282,7 @@ esp_err_t isotp_send_pdu(
             while (esp_timer_get_time() < fc_deadline_us) {
                 vci_can_frame_t rx;
                 if (can_hal_recv(&rx, 5) == ESP_OK) {
-                    if (!is_matching_resp_id(rx.id, cfg) || rx.dlc < 3U) {
+                    if (!is_matching_resp_id(rx.id, rx.is_extd, cfg) || rx.dlc < 3U) {
                         continue;
                     }
                     uint8_t pci_type = (rx.data[0] >> 4) & 0x0FU;
@@ -299,7 +326,7 @@ esp_err_t isotp_send_pdu(
 
         vci_can_frame_t cf = {
             .id      = cfg->can_req_id,
-            .is_extd = (cfg->can_req_id > 0x7FFU),
+            .is_extd = cfg->req_is_extd,
             .is_rtr  = false,
             .dlc     = cf_dlc,
         };
@@ -331,14 +358,13 @@ esp_err_t isotp_send_pdu(
 isotp_rx_status_t isotp_rx_feed_frame(
     isotp_rx_ctx_t *ctx,
     const vci_can_frame_t *frame,
-    const isotp_config_t *cfg
-)
+    const isotp_config_t *cfg)
 {
     if (ctx == NULL || frame == NULL || cfg == NULL || frame->dlc < 2U) {
         return ISOTP_RX_IGNORED;
     }
 
-    if (!is_matching_resp_id(frame->id, cfg)) {
+    if (!is_matching_resp_id(frame->id, frame->is_extd, cfg)) {
         return ISOTP_RX_IGNORED;
     }
 
@@ -346,61 +372,73 @@ isotp_rx_status_t isotp_rx_feed_frame(
 
     switch (pci_type) {
         case ISOTP_PCI_SF: {
-            /* Single Frame (0x0N): store directly in the CLL's 8-byte SF buffer */
             uint8_t sf_len = frame->data[0] & 0x0FU;
             if (sf_len == 0U || sf_len > 7U || (1U + sf_len) > frame->dlc || ctx->cll_sf_buf == NULL) {
                 return ISOTP_RX_IGNORED;
             }
             memcpy(ctx->cll_sf_buf, &frame->data[1], sf_len);
             ctx->rx_can_id     = frame->id;
+            ctx->rx_is_extd    = frame->is_extd;
             ctx->total_len     = sf_len;
             ctx->completed_pdu = ctx->cll_sf_buf;
             return ISOTP_RX_COMPLETE;
         }
 
         case ISOTP_PCI_FF: {
-            /* First Frame (0x1N NN): allocate a 4,095B buffer from the 3-buffer pool */
             if (frame->dlc < 8U) {
                 return ISOTP_RX_IGNORED;
             }
-            uint16_t ff_len = (uint16_t)(((uint16_t)(frame->data[0] & 0x0FU) << 8) | frame->data[1]);
-            uint32_t fc_id  = derive_fc_tx_can_id(frame->id, cfg);
+            uint32_t ff_len = ((uint32_t)(frame->data[0] & 0x0FU) << 8) | frame->data[1];
+            bool fc_is_extd = false;
+            uint32_t fc_id  = derive_fc_tx_can_id(frame->id, frame->is_extd, cfg, &fc_is_extd);
 
-            if (ff_len < 8U) {
+            if (ff_len == 0UL) {
+                /* ISO 15765-2:2016 32-bit FF_DL escape (valid only for > 4095B payloads) */
+                ff_len = ((uint32_t)frame->data[2] << 24)
+                       | ((uint32_t)frame->data[3] << 16)
+                       | ((uint32_t)frame->data[4] << 8)
+                       |  (uint32_t)frame->data[5];
+                if (ff_len <= ISOTP_MAX_PDU_LEN) {
+                    return ISOTP_RX_IGNORED;
+                }
+            } else if (ff_len < 8UL) {
                 return ISOTP_RX_IGNORED;
             }
+
             if (ff_len > ISOTP_MAX_PDU_LEN) {
-                (void)send_fc_frame(fc_id, ISOTP_FC_FS_OVFLW, 0U, 0U, cfg->can_filler_byte, cfg->filler_byte_handling);
-                return ISOTP_RX_ERR_OVERFLOW;
+                (void)send_fc_frame(fc_id, fc_is_extd, ISOTP_FC_FS_OVFLW, 0U, 0U,
+                                    cfg->can_filler_byte, cfg->filler_byte_handling);
+                return ISOTP_RX_ERR_OVERFLOW_DL;
             }
 
-            isotp_mf_buf_t *mf = alloc_mf_buf(cfg->cll_id, frame->id);
+            isotp_mf_buf_t *mf = alloc_mf_buf(cfg->cll_id, frame->id, frame->is_extd);
             if (mf == NULL) {
-                /* All 3x 4,095B Multi-Frame buffers are already in use */
-                (void)send_fc_frame(fc_id, ISOTP_FC_FS_OVFLW, 0U, 0U, cfg->can_filler_byte, cfg->filler_byte_handling);
-                return ISOTP_RX_ERR_OVERFLOW;
+                (void)send_fc_frame(fc_id, fc_is_extd, ISOTP_FC_FS_OVFLW, 0U, 0U,
+                                    cfg->can_filler_byte, cfg->filler_byte_handling);
+                return ISOTP_RX_ERR_OVERFLOW_CH;
             }
 
-            mf->fc_tx_id   = fc_id;
-            mf->total_len  = ff_len;
-            mf->offset     = 6U;
-            mf->next_sn    = 1U;
-            mf->bs_counter = cfg->fc_bs;
+            mf->fc_tx_id      = fc_id;
+            mf->fc_tx_is_extd = fc_is_extd;
+            mf->total_len     = (uint16_t)ff_len;
+            mf->offset        = 6U;
+            mf->next_sn       = 1U;
+            mf->bs_counter    = cfg->fc_bs;
             memcpy(mf->data, &frame->data[2], 6U);
 
             ctx->active_mf   = mf;
             ctx->in_progress = true;
             ctx->rx_can_id   = frame->id;
+            ctx->rx_is_extd  = frame->is_extd;
 
-            /* Transmit Flow Control (CTS = 0x30) back to the physical ECU ID */
             if (send_fc_frame(
                     mf->fc_tx_id,
+                    mf->fc_tx_is_extd,
                     ISOTP_FC_FS_CTS,
                     cfg->fc_bs,
                     cfg->fc_stmin,
                     cfg->can_filler_byte,
-                    cfg->filler_byte_handling
-                ) != ESP_OK) {
+                    cfg->filler_byte_handling) != ESP_OK) {
                 mf->in_use       = false;
                 mf->owner_cll_id = 0U;
                 ctx->active_mf   = NULL;
@@ -412,8 +450,7 @@ isotp_rx_status_t isotp_rx_feed_frame(
         }
 
         case ISOTP_PCI_CF: {
-            /* Consecutive Frame (0x2N): match to the active 4,095B pool buffer for (cll_id, frame->id) */
-            isotp_mf_buf_t *mf = find_active_mf_buf(cfg->cll_id, frame->id);
+            isotp_mf_buf_t *mf = find_active_mf_buf(cfg->cll_id, frame->id, frame->is_extd);
             if (mf == NULL) {
                 return ISOTP_RX_IGNORED;
             }
@@ -446,16 +483,15 @@ isotp_rx_status_t isotp_rx_feed_frame(
             mf->next_sn = (mf->next_sn + 1U) & 0x0FU;
 
             if (mf->offset >= mf->total_len) {
-                /* Multi-Frame reassembly complete! Caller will emit PDU_IT_RESULT and release mf */
                 ctx->active_mf     = mf;
                 ctx->in_progress   = false;
                 ctx->rx_can_id     = mf->rx_can_id;
+                ctx->rx_is_extd    = mf->rx_is_extd;
                 ctx->total_len     = mf->total_len;
                 ctx->completed_pdu = mf->data;
                 return ISOTP_RX_COMPLETE;
             }
 
-            /* If BlockSize > 0, count blocks and send next Flow Control when block finishes */
             if (cfg->fc_bs > 0U) {
                 if (mf->bs_counter > 0U) {
                     mf->bs_counter--;
@@ -464,12 +500,12 @@ isotp_rx_status_t isotp_rx_feed_frame(
                     mf->bs_counter = cfg->fc_bs;
                     if (send_fc_frame(
                             mf->fc_tx_id,
+                            mf->fc_tx_is_extd,
                             ISOTP_FC_FS_CTS,
                             cfg->fc_bs,
                             cfg->fc_stmin,
                             cfg->can_filler_byte,
-                            cfg->filler_byte_handling
-                        ) != ESP_OK) {
+                            cfg->filler_byte_handling) != ESP_OK) {
                         mf->in_use       = false;
                         mf->owner_cll_id = 0U;
                         ctx->active_mf   = NULL;

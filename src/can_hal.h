@@ -70,14 +70,31 @@ bool            can_hal_consume_bus_off_event(void);
 can_bus_state_t can_hal_get_state(void);
 void            can_hal_get_bus_stats(can_bus_stats_t *out_stats);
 
+/**
+ * @brief Set the CAN HAL bus mode while in OFFLINE_STANDBY (MOD_IOCTL 0xF005).
+ */
+esp_err_t       can_hal_set_bus_mode(uint8_t bus_mode);
+
 /* Thread-Safe Spinlock-Guarded Filter Management Wrappers */
 void            can_hal_filter_reset_all(void);
-void            can_hal_filter_set_cll_binding(uint8_t cll_id, uint32_t req_id, uint32_t resp_id, uint8_t addressing_type);
+void            can_hal_filter_set_cll_binding(
+    uint8_t cll_id,
+    uint32_t req_id,
+    bool req_is_extd,
+    uint32_t resp_id,
+    bool resp_is_extd,
+    uint8_t addressing_mode
+);
+void            can_hal_filter_clear_cll_binding(uint8_t cll_id);
 void            can_hal_filter_clear_cll(uint8_t cll_id);
-bool            can_hal_filter_add_pass(uint8_t owner_cll_id, uint32_t pattern, uint32_t mask, bool is_extd, uint8_t *out_handle);
-bool            can_hal_filter_remove_pass(uint8_t owner_cll_id, uint8_t handle);
+bool            can_hal_filter_set_slot(
+    uint8_t owner_cll_id,
+    uint8_t slot_num,
+    bool enable,
+    uint32_t mask_wire,
+    uint32_t pattern_wire
+);
 void            can_hal_filter_clear_pass(uint8_t owner_cll_id);
-uint8_t         can_hal_filter_list_pass(uint8_t owner_cll_id, can_pass_filter_t *out_list, uint8_t max_entries);
 void            can_hal_filter_get_stats(can_filter_stats_t *out_stats);
 
 /* Loopback-Only Verification Hooks (return ESP_ERR_INVALID_ARG in PHYSICAL_CAN) */

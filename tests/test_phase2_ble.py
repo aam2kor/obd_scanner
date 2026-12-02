@@ -166,8 +166,10 @@ async def run_tests():
         # -------------------------------------------------------------------------
         print("Executing TC-P2-05: Sustained Application Payload Throughput Test...", flush=True)
         # Connect CLL 1 in simulated loopback mode for autonomous ECU responses
+        await ble_client.set_bus_mode(VCI_BUS_MODE_SIM_LOOPBACK)
+        await ble_client.cll_create(cll_id=1)
         await ble_client.pdu_set_com_param(0x0001, 500000, cll_id=1)
-        await ble_client.pdu_connect(bus_mode=VCI_BUS_MODE_SIM_LOOPBACK, cll_id=1)
+        await ble_client.cll_connect(cll_id=1)
 
         # Run 50 continuous back-to-back UDS diagnostic requests over encrypted NUS
         NUM_PACKETS = 50
@@ -189,7 +191,7 @@ async def run_tests():
         total_bytes = total_tx_bytes + total_rx_bytes
         throughput_kbps = (total_bytes * 8.0) / (t_elapsed * 1000.0) if t_elapsed > 0 else 0.0
 
-        await ble_client.pdu_disconnect(cll_id=1)
+        await ble_client.cll_destroy(cll_id=1)
 
         # Verification: Sustained bidirectional exchange with DLE 251 and no dropped packets
         passed_05 = (throughput_kbps > 0 and t_elapsed < 5.0)

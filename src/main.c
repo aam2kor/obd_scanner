@@ -239,9 +239,9 @@ static void host_io_task(void *arg)
                 }
             } else if (res == DPDU_PARSE_ERR_CRC) {
                 s_vci_state.crc_err_count++;
-                emit_rx_framing_error(s_ble_parser.frame.cll_id, s_ble_parser.frame.cop_id, PDU_ERR_CRC_MISMATCH);
+                emit_rx_framing_error(s_ble_parser.frame.cll_id, s_ble_parser.frame.cop_id, PDU_SUB_NONE);
             } else if (res == DPDU_PARSE_ERR_HDR) {
-                emit_rx_framing_error(0U, 0U, PDU_ERR_MALFORMED_FRAME);
+                emit_rx_framing_error(0U, 0U, PDU_SUB_NONE);
             }
         }
 
@@ -268,9 +268,9 @@ static void host_io_task(void *arg)
                     }
                 } else if (res == DPDU_PARSE_ERR_CRC) {
                     s_vci_state.crc_err_count++;
-                    emit_rx_framing_error(s_uart_parser.frame.cll_id, s_uart_parser.frame.cop_id, PDU_ERR_CRC_MISMATCH);
+                    emit_rx_framing_error(s_uart_parser.frame.cll_id, s_uart_parser.frame.cop_id, PDU_SUB_NONE);
                 } else if (res == DPDU_PARSE_ERR_HDR) {
-                    emit_rx_framing_error(0U, 0U, PDU_ERR_MALFORMED_FRAME);
+                    emit_rx_framing_error(0U, 0U, PDU_SUB_NONE);
                 }
             }
         }

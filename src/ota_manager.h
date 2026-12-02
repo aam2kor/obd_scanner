@@ -3,7 +3,7 @@
  * @brief Wireless Bluetooth OTA Firmware Update Manager (Core 0, Dual-Slot A/B).
  *
  * Manages zero-brick OTA updates over encrypted Bluetooth Classic SPP and BLE NUS
- * via vendor opcodes 0x10..0x13 on the existing ISO 22900-2 0xAA55 wire protocol.
+ * via ICD v1.1 opcodes 0x70..0x73 on the 0xAA55 wire protocol.
  */
 
 #ifndef OTA_MANAGER_H
@@ -39,7 +39,7 @@ void ota_manager_confirm_boot_if_pending(void);
 bool ota_manager_is_active(void);
 
 /**
- * @brief Handle an incoming vendor OTA command (0x10..0x13) on Core 0 (host_io_task).
+ * @brief Handle an incoming ICD v1.1 FOTA command (0x70..0x73) on Core 0 (host_io_task).
  *
  * @param state         VCI D-PDU engine state (used to enforce online_cll_count == 0).
  * @param cmd           Parsed 0xAA55 command frame.

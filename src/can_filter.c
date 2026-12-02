@@ -1,6 +1,6 @@
 /**
  * @file can_filter.c
- * @brief Layer 4: Pure-C Deterministic CAN RX Acceptance Filter Engine.
+ * @brief Layer 4: Pure-C Deterministic CAN RX Acceptance Filter Engine (ICD v1.1).
  */
 
 #include "can_filter.h"
@@ -15,7 +15,6 @@
 #define CAN_OBD29_FUNC_REQ_ID           0x18DB33F1UL
 #define CAN_OBD29_PHYS_REQ_BASE         0x18DA00F1UL
 #define CAN_OBD29_PHYS_REQ_MASK         0xFFFF00FFUL
-#define CAN_ADDR_TYPE_FUNCTIONAL        0U
 
 typedef struct {
     bool     active;
@@ -65,7 +64,10 @@ static bool matches_pass_filters(uint32_t id, bool is_extd)
 {
     for (uint8_t i = 0U; i < VCI_CAN_MAX_PASS_FILTERS; i++) {
         const can_pass_filter_t *slot = &s_pass_slots[i];
-        if (!slot->in_use || (slot->is_extd != is_extd)) {
+        if (!slot->in_use) {
+            continue;
+        }
+        if (slot->ide_enforced && (slot->is_extd != is_extd)) {
             continue;
         }
         if ((id & slot->mask) == (slot->pattern & slot->mask)) {
@@ -82,26 +84,44 @@ void can_filter_reset_all(void)
     memset(&s_stats, 0, sizeof(s_stats));
 }
 
-void can_filter_set_cll_binding(uint8_t cll_id, uint32_t req_id, uint32_t resp_id, uint8_t addressing_type)
+void can_filter_set_cll_binding(
+    uint8_t cll_id,
+    uint32_t req_id,
+    bool req_is_extd,
+    uint32_t resp_id,
+    bool resp_is_extd,
+    uint8_t addressing_mode)
 {
+    (void)addressing_mode;
     if (cll_id < 1U || cll_id > VCI_MAX_CLLS) {
         return;
     }
 
     can_cll_auto_binding_t *bind = &s_cll_auto[cll_id - 1U];
-    bool resp_is_extd = (resp_id > CAN_STD_ID_MASK);
-    bool obd11_req_or_resp = (addressing_type == CAN_ADDR_TYPE_FUNCTIONAL) ||
-                             (req_id == CAN_OBD11_FUNC_REQ_ID) ||
-                             (req_id >= CAN_OBD11_PHYS_REQ_MIN && req_id <= CAN_OBD11_PHYS_REQ_MAX) ||
-                             (resp_id >= CAN_OBD11_RESP_MIN && resp_id <= CAN_OBD11_RESP_MAX);
+    uint32_t clean_req  = req_id  & (req_is_extd  ? CAN_EXT_ID_MASK : CAN_STD_ID_MASK);
+    uint32_t clean_resp = resp_id & (resp_is_extd ? CAN_EXT_ID_MASK : CAN_STD_ID_MASK);
+
+    bool obd11_req_or_resp = (!req_is_extd && (clean_req == CAN_OBD11_FUNC_REQ_ID ||
+                             (clean_req >= CAN_OBD11_PHYS_REQ_MIN && clean_req <= CAN_OBD11_PHYS_REQ_MAX))) ||
+                             (!resp_is_extd && (clean_resp >= CAN_OBD11_RESP_MIN && clean_resp <= CAN_OBD11_RESP_MAX));
+
+    bool obd29_req_or_resp = (req_is_extd && (clean_req == CAN_OBD29_FUNC_REQ_ID ||
+                             ((clean_req & CAN_OBD29_PHYS_REQ_MASK) == CAN_OBD29_PHYS_REQ_BASE))) ||
+                             (resp_is_extd && ((clean_resp & CAN_OBD29_RESP_MASK) == CAN_OBD29_RESP_BASE));
 
     bind->active       = true;
     bind->resp_is_extd = resp_is_extd;
-    bind->resp_id      = resp_id & (resp_is_extd ? CAN_EXT_ID_MASK : CAN_STD_ID_MASK);
-    bind->obd11_range  = (!resp_is_extd && req_id <= CAN_STD_ID_MASK && obd11_req_or_resp);
-    bind->obd29_range  = (req_id == CAN_OBD29_FUNC_REQ_ID) ||
-                         ((req_id & CAN_OBD29_PHYS_REQ_MASK) == CAN_OBD29_PHYS_REQ_BASE) ||
-                         ((resp_id & CAN_OBD29_RESP_MASK) == CAN_OBD29_RESP_BASE);
+    bind->resp_id      = clean_resp;
+    bind->obd11_range  = obd11_req_or_resp;
+    bind->obd29_range  = obd29_req_or_resp;
+}
+
+void can_filter_clear_cll_binding(uint8_t cll_id)
+{
+    if (cll_id < 1U || cll_id > VCI_MAX_CLLS) {
+        return;
+    }
+    memset(&s_cll_auto[cll_id - 1U], 0, sizeof(s_cll_auto[cll_id - 1U]));
 }
 
 void can_filter_clear_cll(uint8_t cll_id)
@@ -109,56 +129,59 @@ void can_filter_clear_cll(uint8_t cll_id)
     if (cll_id < 1U || cll_id > VCI_MAX_CLLS) {
         return;
     }
-    memset(&s_cll_auto[cll_id - 1U], 0, sizeof(s_cll_auto[cll_id - 1U]));
+    can_filter_clear_cll_binding(cll_id);
     can_filter_clear_pass(cll_id);
 }
 
-bool can_filter_add_pass(uint8_t owner_cll_id, uint32_t pattern, uint32_t mask, bool is_extd, uint8_t *out_handle)
+bool can_filter_set_slot(
+    uint8_t owner_cll_id,
+    uint8_t slot_num,
+    bool enable,
+    uint32_t mask_wire,
+    uint32_t pattern_wire)
 {
-    if (owner_cll_id > VCI_MAX_CLLS) {
-        return false;
-    }
-    if (!is_valid_can_id(pattern, is_extd) || !is_valid_can_id(mask, is_extd)) {
+    if (owner_cll_id < 1U || owner_cll_id > VCI_MAX_CLLS || slot_num >= VCI_CAN_MAX_PASS_FILTERS) {
         return false;
     }
 
-    for (uint8_t i = 0U; i < VCI_CAN_MAX_PASS_FILTERS; i++) {
-        if (!s_pass_slots[i].in_use) {
-            can_pass_filter_t *slot = &s_pass_slots[i];
-            slot->in_use       = true;
-            slot->handle       = (uint8_t)(i + 1U);
-            slot->owner_cll_id = owner_cll_id;
-            slot->is_extd      = is_extd;
-            slot->pattern      = pattern;
-            slot->mask         = mask;
-            s_stats.active_pass_count++;
-            if (out_handle != NULL) {
-                *out_handle = slot->handle;
+    can_pass_filter_t *slot = &s_pass_slots[slot_num];
+    if (slot->in_use && slot->owner_cll_id != owner_cll_id) {
+        return false;
+    }
+
+    if (!enable) {
+        if (slot->in_use) {
+            memset(slot, 0, sizeof(*slot));
+            if (s_stats.active_pass_count > 0U) {
+                s_stats.active_pass_count--;
             }
-            return true;
         }
+        return true;
     }
-    return false;
-}
 
-bool can_filter_remove_pass(uint8_t owner_cll_id, uint8_t handle)
-{
-    if (handle < 1U || handle > VCI_CAN_MAX_PASS_FILTERS) {
+    bool pat_extd     = (pattern_wire & CAN_WIRE_IDE_FLAG) != 0UL;
+    uint32_t pat_raw  = pattern_wire & ~CAN_WIRE_IDE_FLAG;
+    if (!is_valid_can_id(pat_raw, pat_extd)) {
         return false;
     }
 
-    can_pass_filter_t *slot = &s_pass_slots[handle - 1U];
+    bool ide_enforced = (mask_wire & CAN_WIRE_IDE_FLAG) != 0UL;
+    uint32_t mask_raw = mask_wire & ~CAN_WIRE_IDE_FLAG;
+    bool mask_extd_range = (!ide_enforced) || pat_extd;
+    if (!is_valid_can_id(mask_raw, mask_extd_range)) {
+        return false;
+    }
+
     if (!slot->in_use) {
-        return false;
+        s_stats.active_pass_count++;
     }
-    if (owner_cll_id != 0U && slot->owner_cll_id != owner_cll_id) {
-        return false;
-    }
-
-    memset(slot, 0, sizeof(*slot));
-    if (s_stats.active_pass_count > 0U) {
-        s_stats.active_pass_count--;
-    }
+    slot->in_use       = true;
+    slot->slot_num     = slot_num;
+    slot->owner_cll_id = owner_cll_id;
+    slot->ide_enforced = ide_enforced;
+    slot->is_extd      = pat_extd;
+    slot->pattern      = pat_raw;
+    slot->mask         = mask_raw;
     return true;
 }
 
@@ -175,26 +198,6 @@ void can_filter_clear_pass(uint8_t owner_cll_id)
             }
         }
     }
-}
-
-uint8_t can_filter_list_pass(uint8_t owner_cll_id, can_pass_filter_t *out_list, uint8_t max_entries)
-{
-    uint8_t count = 0U;
-    for (uint8_t i = 0U; i < VCI_CAN_MAX_PASS_FILTERS; i++) {
-        if (!s_pass_slots[i].in_use) {
-            continue;
-        }
-        if (owner_cll_id != 0U && s_pass_slots[i].owner_cll_id != owner_cll_id) {
-            continue;
-        }
-        if (out_list != NULL && count < max_entries) {
-            out_list[count] = s_pass_slots[i];
-        }
-        if (count < max_entries) {
-            count++;
-        }
-    }
-    return count;
 }
 
 bool can_filter_accept(uint32_t id, bool is_extd, bool is_rtr)

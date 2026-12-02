@@ -49,7 +49,7 @@ static portMUX_TYPE      s_hal_spinlock          = portMUX_INITIALIZER_UNLOCKED;
 static portMUX_TYPE      s_filter_spinlock       = portMUX_INITIALIZER_UNLOCKED;
 
 static can_bus_state_t  s_bus_state             = CAN_BUS_STATE_OFFLINE_STANDBY;
-static uint8_t          s_bus_mode              = VCI_BUS_MODE_SIM_LOOPBACK;
+static uint8_t          s_bus_mode              = VCI_BUS_MODE_PHYSICAL_CAN;
 static uint16_t         s_baud_khz              = 500U;
 static bool             s_twai_installed        = false;
 static int64_t          s_bus_off_entered_us    = 0LL;
@@ -155,7 +155,7 @@ void can_hal_init(void)
 
     portENTER_CRITICAL(&s_hal_spinlock);
     s_bus_state             = CAN_BUS_STATE_OFFLINE_STANDBY;
-    s_bus_mode              = VCI_BUS_MODE_SIM_LOOPBACK;
+    s_bus_mode              = VCI_BUS_MODE_PHYSICAL_CAN;
     s_baud_khz              = 500U;
     s_twai_installed        = false;
     s_bus_off_entered_us    = 0LL;
@@ -510,6 +510,22 @@ void can_hal_get_bus_stats(can_bus_stats_t *out_stats)
     portEXIT_CRITICAL(&s_hal_spinlock);
 }
 
+esp_err_t can_hal_set_bus_mode(uint8_t bus_mode)
+{
+    if (bus_mode != VCI_BUS_MODE_SIM_LOOPBACK && bus_mode != VCI_BUS_MODE_PHYSICAL_CAN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    portENTER_CRITICAL(&s_hal_spinlock);
+    if (s_bus_state != CAN_BUS_STATE_OFFLINE_STANDBY) {
+        portEXIT_CRITICAL(&s_hal_spinlock);
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_bus_mode = bus_mode;
+    portEXIT_CRITICAL(&s_hal_spinlock);
+    return ESP_OK;
+}
+
 void can_hal_filter_reset_all(void)
 {
     portENTER_CRITICAL(&s_filter_spinlock);
@@ -517,10 +533,23 @@ void can_hal_filter_reset_all(void)
     portEXIT_CRITICAL(&s_filter_spinlock);
 }
 
-void can_hal_filter_set_cll_binding(uint8_t cll_id, uint32_t req_id, uint32_t resp_id, uint8_t addressing_type)
+void can_hal_filter_set_cll_binding(
+    uint8_t cll_id,
+    uint32_t req_id,
+    bool req_is_extd,
+    uint32_t resp_id,
+    bool resp_is_extd,
+    uint8_t addressing_mode)
 {
     portENTER_CRITICAL(&s_filter_spinlock);
-    can_filter_set_cll_binding(cll_id, req_id, resp_id, addressing_type);
+    can_filter_set_cll_binding(cll_id, req_id, req_is_extd, resp_id, resp_is_extd, addressing_mode);
+    portEXIT_CRITICAL(&s_filter_spinlock);
+}
+
+void can_hal_filter_clear_cll_binding(uint8_t cll_id)
+{
+    portENTER_CRITICAL(&s_filter_spinlock);
+    can_filter_clear_cll_binding(cll_id);
     portEXIT_CRITICAL(&s_filter_spinlock);
 }
 
@@ -531,18 +560,15 @@ void can_hal_filter_clear_cll(uint8_t cll_id)
     portEXIT_CRITICAL(&s_filter_spinlock);
 }
 
-bool can_hal_filter_add_pass(uint8_t owner_cll_id, uint32_t pattern, uint32_t mask, bool is_extd, uint8_t *out_handle)
+bool can_hal_filter_set_slot(
+    uint8_t owner_cll_id,
+    uint8_t slot_num,
+    bool enable,
+    uint32_t mask_wire,
+    uint32_t pattern_wire)
 {
     portENTER_CRITICAL(&s_filter_spinlock);
-    bool ok = can_filter_add_pass(owner_cll_id, pattern, mask, is_extd, out_handle);
-    portEXIT_CRITICAL(&s_filter_spinlock);
-    return ok;
-}
-
-bool can_hal_filter_remove_pass(uint8_t owner_cll_id, uint8_t handle)
-{
-    portENTER_CRITICAL(&s_filter_spinlock);
-    bool ok = can_filter_remove_pass(owner_cll_id, handle);
+    bool ok = can_filter_set_slot(owner_cll_id, slot_num, enable, mask_wire, pattern_wire);
     portEXIT_CRITICAL(&s_filter_spinlock);
     return ok;
 }
@@ -552,14 +578,6 @@ void can_hal_filter_clear_pass(uint8_t owner_cll_id)
     portENTER_CRITICAL(&s_filter_spinlock);
     can_filter_clear_pass(owner_cll_id);
     portEXIT_CRITICAL(&s_filter_spinlock);
-}
-
-uint8_t can_hal_filter_list_pass(uint8_t owner_cll_id, can_pass_filter_t *out_list, uint8_t max_entries)
-{
-    portENTER_CRITICAL(&s_filter_spinlock);
-    uint8_t count = can_filter_list_pass(owner_cll_id, out_list, max_entries);
-    portEXIT_CRITICAL(&s_filter_spinlock);
-    return count;
 }
 
 void can_hal_filter_get_stats(can_filter_stats_t *out_stats)

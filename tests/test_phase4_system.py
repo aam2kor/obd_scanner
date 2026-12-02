@@ -28,16 +28,16 @@ from obd_scanner_app import (
     NUS_RX_CHAR_UUID,
     NUS_TX_CHAR_UUID,
     VCI_BLE_NAME,
-    PDU_IOCTL_GET_VERSION,
+    PDU_CLLST_OFFLINE,
     PDU_IOCTL_READ_VBATT,
     PDU_STATUS_NOERROR,
     CP_BAUDRATE,
     CP_CAN_PHYS_REQ_ID,
     CP_CAN_RESP_USDT_ID,
-    CP_ADDRESSING_TYPE,
-    CP_P3_PHYS_MS,
+    CP_ADDRESSING_MODE,
+    CP_P3_PHYS,
     CP_ST_MIN,
-    DPDU_ADDR_PHYSICAL,
+    DPDU_ADDR_MODE_11B_NORMAL,
     VCI_BUS_MODE_SIM_LOOPBACK,
     ensure_bluez_just_works_agent,
     run_cyclic_live_stream,
@@ -202,22 +202,24 @@ class SystemTestRunner:
             conn_desc = await ble.connect_ble(scan_timeout=8.0)
             print(f"      Connected: {conn_desc}")
 
-            # Step 1: IOCTLs
+            # Step 1: Identity & IOCTLs
             t0 = time.perf_counter()
-            ack_v = await ble.pdu_ioctl(PDU_IOCTL_GET_VERSION)
+            ver_v = await ble.get_version_info()
             rtt_v_ms = (time.perf_counter() - t0) * 1000.0
             vbatt_mv = await ble.read_vbatt_mv()
 
-            # Step 2: ComParams
+            # Step 2: CLL Create & ComParams
+            await ble.set_bus_mode(VCI_BUS_MODE_SIM_LOOPBACK)
+            await ble.cll_create(cll_id=1)
             await ble.pdu_set_com_param(CP_BAUDRATE, 500000, cll_id=1)
             await ble.pdu_set_com_param(CP_CAN_PHYS_REQ_ID, 0x7E0, cll_id=1)
             await ble.pdu_set_com_param(CP_CAN_RESP_USDT_ID, 0x7E8, cll_id=1)
-            await ble.pdu_set_com_param(CP_ADDRESSING_TYPE, DPDU_ADDR_PHYSICAL, cll_id=1)
-            await ble.pdu_set_com_param(CP_P3_PHYS_MS, 0, cll_id=1)
+            await ble.pdu_set_com_param(CP_ADDRESSING_MODE, DPDU_ADDR_MODE_11B_NORMAL, cll_id=1)
+            await ble.pdu_set_com_param(CP_P3_PHYS, 0, cll_id=1)
             await ble.pdu_set_com_param(CP_ST_MIN, 0, cll_id=1)
 
             # Step 3: CLL Connect
-            await ble.pdu_connect(VCI_BUS_MODE_SIM_LOOPBACK, cll_id=1)
+            await ble.cll_connect(cll_id=1)
 
             # Step 4: OBD-II Single-Frame Query (01 0C Engine RPM)
             t_sf = time.perf_counter()
@@ -239,11 +241,11 @@ class SystemTestRunner:
             # Step 7: Cyclic Live Stream
             rx_cnt = await run_cyclic_live_stream(ble, active_cll=1, cycles_per_pid=3, cycle_time_ms=25)
 
-            # Step 8: CLL Disconnect
-            await ble.pdu_disconnect(cll_id=1)
+            # Step 8: CLL Destroy
+            await ble.cll_destroy(cll_id=1)
 
             suite_passed = (
-                ack_v.status == PDU_STATUS_NOERROR
+                ver_v["vendor"] == "OpenVCI"
                 and vbatt_mv > 0
                 and rpm > 0
                 and len(vin) == 17
@@ -345,26 +347,28 @@ class SystemTestRunner:
         ble = LeanDpduBleClient(device_name=VCI_BLE_NAME, address=self.mac_address)
         try:
             await ble.connect_ble(scan_timeout=8.0)
+            await ble.set_bus_mode(VCI_BUS_MODE_SIM_LOOPBACK)
+            await ble.cll_create(cll_id=1)
             await ble.pdu_set_com_param(CP_BAUDRATE, 500000, cll_id=1)
-            await ble.pdu_connect(VCI_BUS_MODE_SIM_LOOPBACK, cll_id=1)
+            await ble.cll_connect(cll_id=1)
 
             # Abruptly tear down BLE link at Link Layer
             t_drop = time.perf_counter()
             await ble.client.disconnect()
             await asyncio.sleep(0.05)
 
-            # Verify via USB-UART0 that online_mask is reset to 0 in < 100 ms
+            # Verify via USB-UART0 that VCI returns to CLL_OFFLINE in < 100 ms
             from obd_scanner_app import LeanDpduSerialClient
             ser_check = LeanDpduSerialClient(SERIAL_PORT, SERIAL_BAUD)
             try:
-                st_after = ser_check.pdu_get_status(cll_id=1)
+                st_after = ser_check.get_status(cll_id=0)
                 t_abort_ms = (time.perf_counter() - t_drop) * 1000.0
-                abort_passed = (st_after["online_mask"] == 0)
+                abort_passed = (st_after["status_code"] == PDU_CLLST_OFFLINE)
                 self.record_result(
                     "TC-P4-05",
                     "Autonomous Safe Abort on Wireless Link Loss (< 100 ms)",
                     abort_passed,
-                    f"Safe abort confirmed via UART: online_mask=0x{st_after['online_mask']:02X} in {t_abort_ms:.2f} ms",
+                    f"Safe abort confirmed via UART: status=0x{st_after['status_code']:04X} in {t_abort_ms:.2f} ms",
                     "CLL destructed and CAN controller stopped autonomously within < 100 ms",
                 )
             finally:
@@ -384,13 +388,15 @@ class SystemTestRunner:
         ble = LeanDpduBleClient(device_name=VCI_BLE_NAME, address=self.mac_address)
         try:
             await ble.connect_ble(scan_timeout=8.0)
+            await ble.set_bus_mode(VCI_BUS_MODE_SIM_LOOPBACK)
+            await ble.cll_create(cll_id=1)
             await ble.pdu_set_com_param(CP_BAUDRATE, 500000, cll_id=1)
             await ble.pdu_set_com_param(CP_CAN_PHYS_REQ_ID, 0x7E0, cll_id=1)
             await ble.pdu_set_com_param(CP_CAN_RESP_USDT_ID, 0x7E8, cll_id=1)
-            await ble.pdu_set_com_param(CP_ADDRESSING_TYPE, DPDU_ADDR_PHYSICAL, cll_id=1)
-            await ble.pdu_set_com_param(CP_P3_PHYS_MS, 0, cll_id=1)
+            await ble.pdu_set_com_param(CP_ADDRESSING_MODE, DPDU_ADDR_MODE_11B_NORMAL, cll_id=1)
+            await ble.pdu_set_com_param(CP_P3_PHYS, 0, cll_id=1)
             await ble.pdu_set_com_param(CP_ST_MIN, 0, cll_id=1)
-            await ble.pdu_connect(VCI_BUS_MODE_SIM_LOOPBACK, cll_id=1)
+            await ble.cll_connect(cll_id=1)
 
             # Send 20 back-to-back multi-frame VIN requests (window size 4)
             n_reqs = 20

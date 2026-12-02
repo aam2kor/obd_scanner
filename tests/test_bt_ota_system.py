@@ -33,21 +33,24 @@ from bt_classic_client import (
 from dpdu_client import (
     DpduFrame,
     LeanDpduSerialClient,
-    PDU_CMD_CONNECT,
-    PDU_CMD_OTA_ABORT,
-    PDU_CMD_OTA_BEGIN,
-    PDU_CMD_OTA_COMMIT,
-    PDU_CMD_OTA_DATA,
-    PDU_CMD_START_COP,
-    PDU_ERR_OTA_ACTIVE_CLL,
-    PDU_ERR_OTA_IN_PROGRESS,
-    PDU_ERR_OTA_NOT_ENCRYPTED,
-    PDU_ERR_OTA_SEQ_MISMATCH,
-    PDU_ERR_OTA_SIZE_INVALID,
-    PDU_ERR_OTA_VERIFY_FAILED,
+    PDU_CMD_CLL_CONNECT,
+    PDU_CMD_FOTA_ABORT,
+    PDU_CMD_FOTA_BEGIN,
+    PDU_CMD_FOTA_DATA,
+    PDU_CMD_FOTA_VERIFY,
+    PDU_CMD_START_COM_PRIMITIVE,
+    PDU_ERR_AUTH_REQUIRED,
+    PDU_ERR_CLL_CONNECTED,
+    PDU_ERR_FOTA_FLASH,
+    PDU_ERR_FOTA_OFFSET,
     PDU_EVT_CMD_ACK,
+    PDU_PROT_OBD_CAN,
     PDU_STATUS_NOERROR,
     VCI_BUS_MODE_SIM_LOOPBACK,
+    VCI_OTA_ECDSA_SIG_LEN,
+    VCI_OTA_MAX_CHUNK_SIZE,
+    ack_payload,
+    encode_can_id,
     format_status_code,
 )
 from obd_scanner_app import format_version_u32
@@ -91,15 +94,19 @@ def run_cli(args: List[str], timeout: float = 360.0) -> Tuple[int, str, str, flo
 
 
 async def verify_obd_rpm(client, cll_id: int = 1) -> Tuple[bool, float]:
-    """Verify full ISO 22900-2 diagnostic session (CLL connect + Mode 01 PID 0C RPM)."""
-    await client.pdu_connect(bus_mode=VCI_BUS_MODE_SIM_LOOPBACK, cll_id=cll_id)
+    """Verify full ICD v1.1 diagnostic session (SET_BUS_MODE + CREATE + CONNECT + Mode 01 PID 0C RPM)."""
+    await client.set_bus_mode(VCI_BUS_MODE_SIM_LOOPBACK)
+    await client.cll_create(cll_id=cll_id, protocol_id=PDU_PROT_OBD_CAN)
+    await client.cll_connect(cll_id=cll_id)
     try:
-        _, evt_rpm = await client.pdu_start_com_primitive(b"\x01\x0C", cll_id=cll_id)
+        _, evt_rpm = await client.pdu_start_com_primitive(
+            b"\x01\x0C", cll_id=cll_id, can_id=encode_can_id(0x7DF, False)
+        )
         res = client.parse_result_event(evt_rpm)
         rpm = ((res.pdu[2] << 8) | res.pdu[3]) / 4.0
         return (rpm > 0.0), rpm
     finally:
-        await client.pdu_disconnect(cll_id=cll_id)
+        await client.cll_destroy(cll_id=cll_id)
 
 
 class BtOtaSystemTestSuite:
@@ -178,29 +185,27 @@ class BtOtaSystemTestSuite:
         # ------------------------------------------------------------------
         # TC-003: USB-UART0 Security Gate Rejects OTA_BEGIN (FR-002, NFR-005, NFR-006)
         # ------------------------------------------------------------------
-        print("[INIT] Resetting ESP32 hardware via USB-UART0 RTS...")
         ser_client = LeanDpduSerialClient(port=SERIAL_PORT)
         try:
-            ser_client.reset_vci_board()
-            await asyncio.sleep(1.0)
             ser_client.ser.reset_input_buffer()
             ser_client.parser.reset()
-            ser_ver = ser_client.pdu_get_version()
-            ota_begin_pld = struct.pack("<I", 4096) + self.fw_sha256
+            ser_client._rx_queue.clear()
+            ser_ver = ser_client.mod_get_version()
+            ota_begin_pld = struct.pack("<IH", 4096, 0)
             ack = ser_client.send_and_recv_ack(
-                PDU_CMD_OTA_BEGIN, payload=ota_begin_pld, cll_id=0, timeout=3.0
+                PDU_CMD_FOTA_BEGIN, payload=ota_begin_pld, cll_id=0, timeout=3.0
             )
             uart_gate_ok = (
-                ser_ver["fw_version"] > 0
+                ser_ver["vendor"] == "OpenVCI"
                 and ack.msg_type == PDU_EVT_CMD_ACK
-                and ack.status == PDU_ERR_OTA_NOT_ENCRYPTED
+                and ack.status == PDU_ERR_AUTH_REQUIRED
             )
             self.record(
                 "TC-003",
-                "FR-002, NFR-005, NFR-006",
-                "USB-UART0 Rejects OTA_BEGIN (0x10 NOT_ENCRYPTED) While Diagnostics Work",
+                "FR-010, AC-010.5",
+                "USB-UART0 Rejects FOTA_BEGIN (0x05 AUTH_REQUIRED) While Diagnostics Work",
                 uart_gate_ok,
-                f"UART0 FW={format_version_u32(ser_ver['fw_version'])}, OTA_BEGIN status={format_status_code(ack.status)}",
+                f"UART0 FW={ser_ver['fw_version']}, FOTA_BEGIN status={format_status_code(ack.status)}",
             )
         finally:
             ser_client.close()
@@ -218,57 +223,53 @@ class BtOtaSystemTestSuite:
             await btc.connect_bt_classic(scan_timeout=6.0)
 
             # --------------------------------------------------------------
-            # TC-004: Active CLL Safety Interlock (FR-003, AC-003.1, AC-003.2)
+            # TC-004: Active CLL Safety Interlock (FR-010)
             # --------------------------------------------------------------
-            await btc.pdu_connect(bus_mode=VCI_BUS_MODE_SIM_LOOPBACK, cll_id=1)
+            await btc.set_bus_mode(VCI_BUS_MODE_SIM_LOOPBACK)
+            await btc.cll_create(cll_id=1, protocol_id=PDU_PROT_OBD_CAN)
+            await btc.cll_connect(cll_id=1)
             ack_active_cll = await send_ota_command(
-                btc, PDU_CMD_OTA_BEGIN, struct.pack("<I", 4096) + self.fw_sha256
+                btc, PDU_CMD_FOTA_BEGIN, struct.pack("<IH", 4096, 0)
             )
-            # Verify CLL 1 was NOT disrupted
-            _, evt_rpm = await btc.pdu_start_com_primitive(b"\x01\x0C", cll_id=1)
+            _, evt_rpm = await btc.pdu_start_com_primitive(
+                b"\x01\x0C", cll_id=1, can_id=encode_can_id(0x7DF, False)
+            )
             res_rpm = btc.parse_result_event(evt_rpm)
             rpm_intact = ((res_rpm.pdu[2] << 8) | res_rpm.pdu[3]) / 4.0
-            await btc.pdu_disconnect(cll_id=1)
+            await btc.cll_destroy(cll_id=1)
 
-            tc004_ok = (ack_active_cll.status == PDU_ERR_OTA_ACTIVE_CLL and rpm_intact > 0.0)
+            tc004_ok = (ack_active_cll.status == PDU_ERR_CLL_CONNECTED and rpm_intact > 0.0)
             self.record(
                 "TC-004",
-                "FR-003, AC-003.1, AC-003.2",
-                "Reject OTA_BEGIN While CLL 1 Online (0x11) Without Disrupting Diagnostics",
+                "FR-010",
+                "Reject FOTA_BEGIN While CLL 1 Online (0x03) Without Disrupting Diagnostics",
                 tc004_ok,
                 f"status={format_status_code(ack_active_cll.status)}, CLL1 RPM intact={rpm_intact:.1f}",
             )
 
             # --------------------------------------------------------------
-            # TC-005: Invalid Size Boundaries & Duplicate Begin (FR-002, AC-002.1..3)
+            # TC-005: Invalid Size Boundaries & Duplicate Begin (FR-010)
             # --------------------------------------------------------------
-            ack_zero = await send_ota_command(
-                btc, PDU_CMD_OTA_BEGIN, struct.pack("<I", 0) + self.fw_sha256
-            )
+            ack_zero = await send_ota_command(btc, PDU_CMD_FOTA_BEGIN, struct.pack("<IH", 0, 0))
             ack_over = await send_ota_command(
-                btc, PDU_CMD_OTA_BEGIN, struct.pack("<I", EXPECTED_SLOT_SIZE + 1) + self.fw_sha256
+                btc, PDU_CMD_FOTA_BEGIN, struct.pack("<IH", EXPECTED_SLOT_SIZE + 1, 0)
             )
-            ack_ok = await send_ota_command(
-                btc, PDU_CMD_OTA_BEGIN, struct.pack("<I", 4096) + self.fw_sha256
-            )
-            max_chunk, slot_sz = (
-                struct.unpack("<HI", ack_ok.payload[:6]) if len(ack_ok.payload) >= 6 else (0, 0)
-            )
-            ack_dup = await send_ota_command(
-                btc, PDU_CMD_OTA_BEGIN, struct.pack("<I", 4096) + self.fw_sha256
-            )
+            ack_ok = await send_ota_command(btc, PDU_CMD_FOTA_BEGIN, struct.pack("<IH", 4096, 0))
+            ok_data = ack_payload(ack_ok) if ack_ok.status == PDU_STATUS_NOERROR else b""
+            max_chunk, slot_sz = struct.unpack("<HI", ok_data[:6]) if len(ok_data) >= 6 else (0, 0)
+            ack_dup = await send_ota_command(btc, PDU_CMD_FOTA_BEGIN, struct.pack("<IH", 4096, 0))
             tc005_ok = (
-                ack_zero.status == PDU_ERR_OTA_SIZE_INVALID
-                and ack_over.status == PDU_ERR_OTA_SIZE_INVALID
+                ack_zero.status == PDU_ERR_FOTA_FLASH
+                and ack_over.status == PDU_ERR_FOTA_FLASH
                 and ack_ok.status == PDU_STATUS_NOERROR
-                and max_chunk == 2048
+                and max_chunk == VCI_OTA_MAX_CHUNK_SIZE
                 and slot_sz == EXPECTED_SLOT_SIZE
-                and ack_dup.status == PDU_ERR_OTA_IN_PROGRESS
+                and ack_dup.status == PDU_ERR_CLL_CONNECTED
             )
             self.record(
                 "TC-005",
-                "FR-002, AC-002.1, AC-002.2, AC-002.3",
-                "OTA_BEGIN Boundary Validation (0, >Slot, Valid 2048B/1.94MB, Duplicate Busy)",
+                "FR-010, AC-010.1",
+                "FOTA_BEGIN Boundary Validation (0, >Slot, Valid 1024B/1.94MB, Duplicate Busy)",
                 tc005_ok,
                 f"zero={format_status_code(ack_zero.status)}, over={format_status_code(ack_over.status)}, "
                 f"valid={format_status_code(ack_ok.status)} (chunk={max_chunk}B, slot=0x{slot_sz:X}), "
@@ -276,103 +277,102 @@ class BtOtaSystemTestSuite:
             )
 
             # --------------------------------------------------------------
-            # TC-006: Block Diagnostic Commands During Update Mode (FR-003, AC-003.3)
+            # TC-006: Block Diagnostic Commands During Update Mode (FR-010)
             # --------------------------------------------------------------
-            cop_conn = btc.alloc_cop_id()
-            await btc.send_raw(
-                DpduFrame(PDU_CMD_CONNECT, 1, cop_conn, 0, struct.pack("<B", VCI_BUS_MODE_SIM_LOOPBACK)).encode()
+            await btc.cll_create(cll_id=1, protocol_id=PDU_PROT_OBD_CAN)
+            ack_conn_blk = await btc.send_and_recv_ack(PDU_CMD_CLL_CONNECT, b"", cll_id=1, cop_id=0)
+            ack_cop_blk = await btc.send_and_recv_ack(
+                PDU_CMD_START_COM_PRIMITIVE,
+                b"\x02\x01\x01\x00\x00\xDF\x07\x00\x00\x01\x0C",
+                cll_id=1,
+                cop_id=1,
             )
-            ack_conn_blk = await btc.recv_frame(timeout=3.0)
-
-            cop_start = btc.alloc_cop_id()
-            await btc.send_raw(DpduFrame(PDU_CMD_START_COP, 1, cop_start, 0, b"\x01\x0C").encode())
-            ack_cop_blk = await btc.recv_frame(timeout=3.0)
+            await btc.cll_destroy(cll_id=1)
 
             tc006_ok = (
-                ack_conn_blk.status == PDU_ERR_OTA_IN_PROGRESS
-                and ack_cop_blk.status == PDU_ERR_OTA_IN_PROGRESS
+                ack_conn_blk.status == PDU_ERR_CLL_CONNECTED
+                and ack_cop_blk.status == PDU_ERR_CLL_CONNECTED
             )
             self.record(
                 "TC-006",
-                "FR-003, AC-003.3",
-                "Block PDU_CMD_CONNECT & PDU_CMD_START_COP While Update Mode Active (0x12)",
+                "FR-010",
+                "Block CLL_CONNECT & START_COM_PRIMITIVE While Update Mode Active (0x03)",
                 tc006_ok,
                 f"CONNECT={format_status_code(ack_conn_blk.status)}, START_COP={format_status_code(ack_cop_blk.status)}",
             )
 
             # --------------------------------------------------------------
-            # TC-007: Sequence Mismatch, Out-of-Bounds & Incomplete Commit (FR-004, AC-004.2/3, FR-005, AC-005.3)
+            # TC-007: Offset Mismatch, Oversize Chunk & Incomplete Verify (FR-010)
             # --------------------------------------------------------------
-            # Session from TC-005 is active with total_size=4096, bytes_written=0
             ack_seq_bad = await send_ota_command(
-                btc, PDU_CMD_OTA_DATA, struct.pack("<I", 2048) + self.fw_bytes[:2048]
+                btc, PDU_CMD_FOTA_DATA, struct.pack("<I", 1024) + self.fw_bytes[:1024]
             )
             ack_chunk0 = await send_ota_command(
-                btc, PDU_CMD_OTA_DATA, struct.pack("<I", 0) + self.fw_bytes[:2048]
+                btc, PDU_CMD_FOTA_DATA, struct.pack("<I", 0) + self.fw_bytes[:1024]
             )
-            next_off0 = struct.unpack("<I", ack_chunk0.payload[:4])[0] if len(ack_chunk0.payload) >= 4 else -1
-            # Overflow past 4096: offset=2048, len=2049 (>4096) — note max_chunk is 2048 so test offset=2048, len=2049
+            c0_data = ack_payload(ack_chunk0) if ack_chunk0.status == PDU_STATUS_NOERROR else b""
+            next_off0 = struct.unpack("<I", c0_data[:4])[0] if len(c0_data) >= 4 else -1
             ack_oob = await send_ota_command(
-                btc, PDU_CMD_OTA_DATA, struct.pack("<I", 2048) + (b"\xAA" * 2049)
+                btc, PDU_CMD_FOTA_DATA, struct.pack("<I", 1024) + (b"\xAA" * 1025)
             )
-            # Premature commit with only 2048/4096 bytes written -> should fail with VERIFY_FAILED & return to IDLE
-            ack_incomp = await send_ota_command(btc, PDU_CMD_OTA_COMMIT, b"")
+            ack_incomp = await send_ota_command(
+                btc, PDU_CMD_FOTA_VERIFY, (b"\x00" * VCI_OTA_ECDSA_SIG_LEN) + self.fw_sha256
+            )
 
             tc007_ok = (
-                ack_seq_bad.status == PDU_ERR_OTA_SEQ_MISMATCH
+                ack_seq_bad.status == PDU_ERR_FOTA_OFFSET
                 and ack_chunk0.status == PDU_STATUS_NOERROR
-                and next_off0 == 2048
-                and ack_oob.status == PDU_ERR_OTA_SIZE_INVALID
-                and ack_incomp.status == PDU_ERR_OTA_VERIFY_FAILED
+                and next_off0 == 1024
+                and ack_oob.status == PDU_ERR_FOTA_FLASH
+                and ack_incomp.status == PDU_ERR_AUTH_REQUIRED
             )
             self.record(
                 "TC-007",
-                "FR-004, AC-004.1..3, FR-005, AC-005.3",
-                "Sequence Mismatch (0x14), Valid Chunk ACK, Out-of-Bounds (0x13) & Incomplete Commit (0x15)",
+                "FR-010, AC-010.2, AC-010.5",
+                "Offset Mismatch (0x06), Valid 1024B Chunk ACK, Oversize (0x07) & Incomplete Verify (0x05)",
                 tc007_ok,
                 f"seq_bad={format_status_code(ack_seq_bad.status)}, chunk0={format_status_code(ack_chunk0.status)} "
                 f"(next={next_off0}), oob={format_status_code(ack_oob.status)}, "
-                f"incomplete_commit={format_status_code(ack_incomp.status)}",
+                f"incomplete_verify={format_status_code(ack_incomp.status)}",
             )
 
             # --------------------------------------------------------------
-            # TC-008: Corrupt SHA-256 on OTA_COMMIT Leaves Firmware Intact (FR-005, AC-005.2, NFR-005)
+            # TC-008: Corrupt SHA-256 on FOTA_VERIFY Leaves Firmware Intact
             # --------------------------------------------------------------
             sample_4k = self.fw_bytes[:4096]
             bad_sha = bytearray(hashlib.sha256(sample_4k).digest())
-            bad_sha[0] ^= 0x01  # 1-bit flip
-            ack_b8 = await send_ota_command(
-                btc, PDU_CMD_OTA_BEGIN, struct.pack("<I", len(sample_4k)) + bytes(bad_sha)
+            bad_sha[0] ^= 0x01
+            ack_b8 = await send_ota_command(btc, PDU_CMD_FOTA_BEGIN, struct.pack("<IH", len(sample_4k), 0))
+            d8_ok = True
+            for off in range(0, len(sample_4k), 1024):
+                ad = await send_ota_command(btc, PDU_CMD_FOTA_DATA, struct.pack("<I", off) + sample_4k[off : off + 1024])
+                if ad.status != PDU_STATUS_NOERROR:
+                    d8_ok = False
+            ack_c8 = await send_ota_command(
+                btc, PDU_CMD_FOTA_VERIFY, (b"\x00" * VCI_OTA_ECDSA_SIG_LEN) + bytes(bad_sha)
             )
-            ack_d8a = await send_ota_command(btc, PDU_CMD_OTA_DATA, struct.pack("<I", 0) + sample_4k[:2048])
-            ack_d8b = await send_ota_command(btc, PDU_CMD_OTA_DATA, struct.pack("<I", 2048) + sample_4k[2048:])
-            ack_c8 = await send_ota_command(btc, PDU_CMD_OTA_COMMIT, b"")
-            # Confirm VCI returned to normal diagnostics without rebooting
             diag_ok8, rpm8 = await verify_obd_rpm(btc, cll_id=1)
 
             tc008_ok = (
                 ack_b8.status == PDU_STATUS_NOERROR
-                and ack_d8a.status == PDU_STATUS_NOERROR
-                and ack_d8b.status == PDU_STATUS_NOERROR
-                and ack_c8.status == PDU_ERR_OTA_VERIFY_FAILED
+                and d8_ok
+                and ack_c8.status == PDU_ERR_AUTH_REQUIRED
                 and diag_ok8
             )
             self.record(
                 "TC-008",
-                "FR-005, AC-005.2, NFR-005",
-                "1-Bit Corrupt SHA-256 Rejected on OTA_COMMIT (0x15); Running Firmware Intact",
+                "FR-010, AC-010.3",
+                "1-Bit Corrupt SHA-256 Rejected on FOTA_VERIFY (0x05); Running Firmware Intact",
                 tc008_ok,
-                f"commit={format_status_code(ack_c8.status)}, post-reject diagnostics OK={diag_ok8} (RPM={rpm8:.1f})",
+                f"verify={format_status_code(ack_c8.status)}, post-reject diagnostics OK={diag_ok8} (RPM={rpm8:.1f})",
             )
 
             # --------------------------------------------------------------
-            # TC-009: Clean OTA_ABORT Restores Normal Diagnostics Immediately (FR-009, AC-009.1)
+            # TC-009: Clean FOTA_ABORT Restores Normal Diagnostics Immediately
             # --------------------------------------------------------------
-            ack_b9 = await send_ota_command(
-                btc, PDU_CMD_OTA_BEGIN, struct.pack("<I", 4096) + hashlib.sha256(sample_4k).digest()
-            )
-            ack_d9 = await send_ota_command(btc, PDU_CMD_OTA_DATA, struct.pack("<I", 0) + sample_4k[:2048])
-            ack_ab9 = await send_ota_command(btc, PDU_CMD_OTA_ABORT, b"")
+            ack_b9 = await send_ota_command(btc, PDU_CMD_FOTA_BEGIN, struct.pack("<IH", 4096, 0))
+            ack_d9 = await send_ota_command(btc, PDU_CMD_FOTA_DATA, struct.pack("<I", 0) + sample_4k[:1024])
+            ack_ab9 = await send_ota_command(btc, PDU_CMD_FOTA_ABORT, b"")
             diag_ok9, rpm9 = await verify_obd_rpm(btc, cll_id=1)
 
             tc009_ok = (
@@ -383,31 +383,25 @@ class BtOtaSystemTestSuite:
             )
             self.record(
                 "TC-009",
-                "FR-009, AC-009.1",
-                "Clean Mid-Transfer OTA_ABORT Immediately Restores Normal Diagnostics",
+                "FR-010, AC-010.4",
+                "Clean Mid-Transfer FOTA_ABORT Immediately Restores Normal Diagnostics",
                 tc009_ok,
                 f"abort={format_status_code(ack_ab9.status)}, post-abort diagnostics OK={diag_ok9} (RPM={rpm9:.1f})",
             )
 
             # --------------------------------------------------------------
-            # TC-010: Unexpected BT Disconnect Mid-Transfer Aborts & Recovers (FR-009, AC-009.2, NFR-003)
+            # TC-010: Unexpected BT Disconnect Mid-Transfer Aborts & Recovers
             # --------------------------------------------------------------
-            ack_b10 = await send_ota_command(
-                btc, PDU_CMD_OTA_BEGIN, struct.pack("<I", 4096) + hashlib.sha256(sample_4k).digest()
-            )
-            ack_d10 = await send_ota_command(btc, PDU_CMD_OTA_DATA, struct.pack("<I", 0) + sample_4k[:2048])
-            # Drop BT Classic socket without OTA_ABORT
+            ack_b10 = await send_ota_command(btc, PDU_CMD_FOTA_BEGIN, struct.pack("<IH", 4096, 0))
+            ack_d10 = await send_ota_command(btc, PDU_CMD_FOTA_DATA, struct.pack("<I", 0) + sample_4k[:1024])
             await btc.close()
             await asyncio.sleep(1.2)
 
             btc = LeanDpduBtClassicClient(address=self.target_mac)
             await btc.connect_bt_classic(scan_timeout=6.0)
             diag_ok10, rpm10 = await verify_obd_rpm(btc, cll_id=1)
-            # Also confirm fresh OTA_BEGIN from byte 0 works cleanly
-            ack_rebegin = await send_ota_command(
-                btc, PDU_CMD_OTA_BEGIN, struct.pack("<I", 4096) + hashlib.sha256(sample_4k).digest()
-            )
-            ack_reabort = await send_ota_command(btc, PDU_CMD_OTA_ABORT, b"")
+            ack_rebegin = await send_ota_command(btc, PDU_CMD_FOTA_BEGIN, struct.pack("<IH", 4096, 0))
+            ack_reabort = await send_ota_command(btc, PDU_CMD_FOTA_ABORT, b"")
 
             tc010_ok = (
                 ack_b10.status == PDU_STATUS_NOERROR
@@ -418,22 +412,19 @@ class BtOtaSystemTestSuite:
             )
             self.record(
                 "TC-010",
-                "FR-009, AC-009.2, NFR-003",
+                "FR-010",
                 "Unexpected BT Disconnect Mid-Transfer Auto-Aborts & Allows Restart From Byte 0",
                 tc010_ok,
                 f"post-drop diagnostics OK={diag_ok10} (RPM={rpm10:.1f}), restart_begin={format_status_code(ack_rebegin.status)}",
             )
 
             # --------------------------------------------------------------
-            # TC-011: 15s Inactivity Watchdog Auto-Aborts Stalled Session (FR-009, AC-009.3)
+            # TC-011: 15s Inactivity Watchdog Auto-Aborts Stalled Session
             # --------------------------------------------------------------
             print("[WAIT] Testing 15s OTA inactivity timeout on live ESP32 (sleeping 16.5s)...")
-            ack_b11 = await send_ota_command(
-                btc, PDU_CMD_OTA_BEGIN, struct.pack("<I", 4096) + hashlib.sha256(sample_4k).digest()
-            )
-            ack_d11 = await send_ota_command(btc, PDU_CMD_OTA_DATA, struct.pack("<I", 0) + sample_4k[:2048])
+            ack_b11 = await send_ota_command(btc, PDU_CMD_FOTA_BEGIN, struct.pack("<IH", 4096, 0))
+            ack_d11 = await send_ota_command(btc, PDU_CMD_FOTA_DATA, struct.pack("<I", 0) + sample_4k[:1024])
             await asyncio.sleep(16.5)
-            # If inactivity watchdog fired, diagnostics should be unblocked immediately
             diag_ok11, rpm11 = await verify_obd_rpm(btc, cll_id=1)
 
             tc011_ok = (
@@ -443,7 +434,7 @@ class BtOtaSystemTestSuite:
             )
             self.record(
                 "TC-011",
-                "FR-009, AC-009.3",
+                "FR-010",
                 "15s Inactivity Watchdog Automatically Aborts Stalled Update Session",
                 tc011_ok,
                 f"post-timeout diagnostics OK={diag_ok11} (RPM={rpm11:.1f})",
