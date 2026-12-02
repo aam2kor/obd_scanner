@@ -2,10 +2,10 @@
 
 - **Feature Slug**: `can-dll-hardening`
 - **Owner**: `delivery-manager`
-- **Status**: `In Review`
+- **Status**: `Approved`
 - **Verdict**: `Go`
 - **Last Updated**: `2026-12-02`
-- **Target Branch / Commit**: `main` / `<pending>`
+- **Target Branch / Commit**: `main` / `8c8ffbd` (`8c8ffbd7897dcf07be7bae880f6d7ebf06eb0a7b`)
 
 ---
 
