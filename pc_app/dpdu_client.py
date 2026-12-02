@@ -30,6 +30,19 @@ PDU_CMD_CANCEL_COP   = 0x05
 PDU_CMD_GET_STATUS   = 0x06
 PDU_CMD_GET_COMPARAM = 0x07
 PDU_CMD_MOD_CTRL     = 0x08
+PDU_CMD_FILTER_CTRL  = 0x09
+
+# CAN RX Filter Control Sub-Opcodes (PDU_CMD_FILTER_CTRL = 0x09)
+PDU_FLT_OP_START_PASS = 0x01
+PDU_FLT_OP_STOP       = 0x02
+PDU_FLT_OP_CLEAR      = 0x03
+PDU_FLT_OP_QUERY      = 0x04
+
+# CAN Bus States (PDU_IOCTL_GET_CAN_STATE = 0xF001)
+CAN_BUS_STATE_OFFLINE_STANDBY = 0
+CAN_BUS_STATE_ONLINE_NORMAL   = 1
+CAN_BUS_STATE_BUS_OFF_BACKOFF = 2
+CAN_BUS_STATE_RECOVERING      = 3
 
 # Vendor Wireless Bluetooth OTA Commands (CLL_ID=0x00)
 PDU_CMD_OTA_BEGIN    = 0x10
@@ -94,6 +107,10 @@ PDU_STATUS_UNSUPPORTED             = PDU_ERR_FCT_NOT_SUPPORTED
 PDU_IOCTL_READ_VBATT               = 0x0001
 PDU_IOCTL_GET_CABLE_ID             = 0x0002
 PDU_IOCTL_GET_VERSION              = 0x0003
+PDU_IOCTL_GET_CAN_STATE            = 0xF001
+PDU_IOCTL_SIM_INJECT_BUS_OFF       = 0xF002
+PDU_IOCTL_SIM_GET_LAST_RX          = 0xF003
+PDU_IOCTL_SIM_INJECT_RX_FRAME      = 0xF004
 
 # D-PDU Status Codes (2B LE in 0x82 PDU_IT_STATUS)
 PDU_COPST_IDLE                     = 0x8001
@@ -119,7 +136,7 @@ PDU_ERR_CRC_MISMATCH               = 0x0004
 PDU_ERR_MALFORMED_FRAME            = 0x0005
 PDU_ERR_CANCELLED                  = 0x0006
 
-# 13 ISO 22900-2 Annex B ComParam IDs (2B LE)
+# 14 ISO 22900-2 Annex B ComParam IDs (2B LE)
 CP_BAUDRATE         = 0x0001
 CP_CAN_PHYS_REQ_ID  = 0x0002
 CP_CAN_RESP_USDT_ID = 0x0003
@@ -133,6 +150,7 @@ CP_P2_MAX_MS        = 0x000A
 CP_P2_STAR_MS       = 0x000B
 CP_P3_PHYS_MS       = 0x000C
 CP_P3_FUNC_MS       = 0x000D
+CP_CAN_FILLER_BYTE_HANDLING = 0x000E
 
 # Vendor BLE Transport ComParams
 CP_BLE_CONN_INTERVAL    = 0xF001
@@ -409,6 +427,115 @@ class LeanDpduSerialClient:
         fw_ver, hw_ver = struct.unpack("<II", ack.payload[:8])
         serial_mac = ack.payload[8:14].hex(":").upper()
         return {"fw_version": fw_ver, "hw_version": hw_ver, "serial": serial_mac}
+
+    def pdu_get_can_state(self) -> dict:
+        ack = self.pdu_ioctl(PDU_IOCTL_GET_CAN_STATE)
+        assert ack.status == PDU_STATUS_NOERROR and len(ack.payload) == 24
+        (
+            bus_state,
+            bus_mode,
+            baud_khz,
+            active_pass_filters,
+            bus_off_count,
+            recovery_count,
+            rx_accepted,
+            rx_dropped_rtr,
+            rx_dropped_filter,
+        ) = struct.unpack("<BBHB3xIIIHH", ack.payload)
+        return {
+            "bus_state": bus_state,
+            "bus_mode": bus_mode,
+            "baud_khz": baud_khz,
+            "active_pass_filters": active_pass_filters,
+            "bus_off_count": bus_off_count,
+            "recovery_count": recovery_count,
+            "rx_accepted": rx_accepted,
+            "rx_dropped_rtr": rx_dropped_rtr,
+            "rx_dropped_filter": rx_dropped_filter,
+        }
+
+    def pdu_sim_inject_bus_off(self) -> DpduFrame:
+        return self.pdu_ioctl(PDU_IOCTL_SIM_INJECT_BUS_OFF)
+
+    def pdu_sim_get_last_rx(self) -> Tuple[DpduFrame, Optional[dict]]:
+        ack = self.pdu_ioctl(PDU_IOCTL_SIM_GET_LAST_RX)
+        if ack.status != PDU_STATUS_NOERROR or len(ack.payload) != 12:
+            return ack, None
+        rx_count, last_id, last_dlc, last_is_extd, last_filler_byte = struct.unpack("<IIBBBx", ack.payload)
+        return ack, {
+            "rx_count": rx_count,
+            "last_id": last_id,
+            "last_dlc": last_dlc,
+            "last_is_extd": bool(last_is_extd),
+            "last_filler_byte": last_filler_byte,
+        }
+
+    def pdu_sim_inject_rx_frame(
+        self,
+        can_id: int,
+        is_extd: bool = False,
+        is_rtr: bool = False,
+        eval_now: bool = True,
+        data: bytes = b"",
+    ) -> Tuple[DpduFrame, Optional[bool]]:
+        payload = struct.pack(
+            "<HIBBBB",
+            PDU_IOCTL_SIM_INJECT_RX_FRAME,
+            can_id,
+            1 if is_extd else 0,
+            1 if is_rtr else 0,
+            1 if eval_now else 0,
+            len(data),
+        ) + data
+        ack = self.send_and_recv_ack(PDU_CMD_MOD_CTRL, payload=payload, cll_id=0, cop_id=0)
+        if ack.status != PDU_STATUS_NOERROR:
+            return ack, None
+        if eval_now and len(ack.payload) == 1:
+            return ack, bool(ack.payload[0])
+        return ack, None
+
+    def pdu_filter_start_pass(
+        self,
+        pattern: int,
+        mask: int,
+        is_extd: bool = False,
+        cll_id: int = 1,
+    ) -> Tuple[DpduFrame, Optional[int]]:
+        payload = struct.pack("<BBII", PDU_FLT_OP_START_PASS, 1 if is_extd else 0, pattern, mask)
+        ack = self.send_and_recv_ack(PDU_CMD_FILTER_CTRL, payload=payload, cll_id=cll_id)
+        handle = ack.payload[0] if (ack.status == PDU_STATUS_NOERROR and len(ack.payload) == 1) else None
+        return ack, handle
+
+    def pdu_filter_stop(self, handle: int, cll_id: int = 1) -> DpduFrame:
+        payload = struct.pack("<BB", PDU_FLT_OP_STOP, handle)
+        return self.send_and_recv_ack(PDU_CMD_FILTER_CTRL, payload=payload, cll_id=cll_id)
+
+    def pdu_filter_clear(self, cll_id: int = 0) -> DpduFrame:
+        payload = struct.pack("<B", PDU_FLT_OP_CLEAR)
+        return self.send_and_recv_ack(PDU_CMD_FILTER_CTRL, payload=payload, cll_id=cll_id)
+
+    def pdu_filter_query(self, cll_id: int = 0) -> list[dict]:
+        payload = struct.pack("<B", PDU_FLT_OP_QUERY)
+        ack = self.send_and_recv_ack(PDU_CMD_FILTER_CTRL, payload=payload, cll_id=cll_id)
+        assert ack.status == PDU_STATUS_NOERROR and len(ack.payload) >= 1
+        count = ack.payload[0]
+        assert len(ack.payload) == 1 + (count * 12)
+        entries: list[dict] = []
+        for i in range(count):
+            offset = 1 + (i * 12)
+            handle, owner_cll_id, is_extd, pattern, mask = struct.unpack(
+                "<BBBxII", ack.payload[offset : offset + 12]
+            )
+            entries.append(
+                {
+                    "handle": handle,
+                    "owner_cll_id": owner_cll_id,
+                    "is_extd": bool(is_extd),
+                    "pattern": pattern,
+                    "mask": mask,
+                }
+            )
+        return entries
 
     def pdu_get_status(self, cll_id: int = 1) -> dict:
         rsp = self.send_and_recv_ack(PDU_CMD_GET_STATUS, cll_id=cll_id)

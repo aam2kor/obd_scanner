@@ -27,9 +27,38 @@
 #define ECU_PAD_BYTE            0xCCU
 
 /* Active response CAN ID & addressing mode for the current request */
-static uint32_t s_active_resp_id    = OBD_ECU1_RESP_ID_11;
-static bool     s_active_is_extd    = false;
-static uint8_t  s_last_rx_pad_byte  = 0xCCU;
+static uint32_t          s_active_resp_id    = OBD_ECU1_RESP_ID_11;
+static bool              s_active_is_extd    = false;
+static uint8_t           s_last_rx_pad_byte  = 0xCCU;
+static portMUX_TYPE      s_ecu_sim_spinlock  = portMUX_INITIALIZER_UNLOCKED;
+static ecu_sim_last_rx_t s_last_rx;
+
+static void record_last_rx(const vci_can_frame_t *rx)
+{
+    if (rx == NULL) {
+        return;
+    }
+    uint8_t filler = (rx->dlc == VCI_CAN_MAX_DLC) ? rx->data[7] : 0x00U;
+    s_last_rx_pad_byte = filler;
+
+    portENTER_CRITICAL(&s_ecu_sim_spinlock);
+    s_last_rx.rx_count++;
+    s_last_rx.last_id          = rx->id;
+    s_last_rx.last_dlc         = rx->dlc;
+    s_last_rx.last_is_extd     = rx->is_extd;
+    s_last_rx.last_filler_byte = filler;
+    portEXIT_CRITICAL(&s_ecu_sim_spinlock);
+}
+
+void ecu_sim_get_last_rx(ecu_sim_last_rx_t *out_info)
+{
+    if (out_info == NULL) {
+        return;
+    }
+    portENTER_CRITICAL(&s_ecu_sim_spinlock);
+    *out_info = s_last_rx;
+    portEXIT_CRITICAL(&s_ecu_sim_spinlock);
+}
 
 /* Simulated 17-character VIN (writable via UDS 0x2E F190, readable via OBD Mode 09 PID 02) */
 static uint8_t s_ecu_vin[18] = "1FAFP40411F192837";
@@ -82,7 +111,7 @@ static bool wait_for_tester_fc(uint8_t *out_bs, uint8_t *out_stmin, uint32_t tim
             if (pci_type == 0x03U && fs == 0x00U) { /* Flow Control CTS */
                 *out_bs    = rx.data[1];
                 *out_stmin = rx.data[2];
-                s_last_rx_pad_byte = rx.data[7];
+                record_last_rx(&rx);
                 return true;
             }
         }
@@ -394,7 +423,7 @@ static void ecu_sim_task(void *arg)
                 s_active_resp_id = OBD_ECU1_RESP_ID_29;
             }
         }
-        s_last_rx_pad_byte = rx.data[7];
+        record_last_rx(&rx);
 
         uint8_t pci_type = (rx.data[0] >> 4) & 0x0FU;
 
@@ -429,6 +458,10 @@ static void ecu_sim_task(void *arg)
             }
             uint16_t rem = rx_total_len - rx_offset;
             uint16_t chunk = (rem > 7U) ? 7U : rem;
+            if ((1U + chunk) > rx.dlc) {
+                rx_mf_active = false;
+                continue;
+            }
             memcpy(&rx_buf[rx_offset], &rx.data[1], chunk);
             rx_offset += chunk;
             rx_next_sn = (rx_next_sn + 1U) & 0x0FU;

@@ -297,6 +297,8 @@ static void vci_rt_task(void *arg)
             dpdu_engine_destruct_all(&s_vci_state, host_send_packet, false);
         }
 
+        dpdu_engine_poll_bus(&s_vci_state, host_send_packet);
+
         bool did_work = dpdu_engine_step_round_robin(&s_vci_state, host_send_packet);
         if (!did_work) {
             /* Sleep up to 1 tick (10 ms) or until woken immediately by xTaskNotifyGive on Core 0 */

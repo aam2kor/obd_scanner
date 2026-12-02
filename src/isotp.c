@@ -20,6 +20,10 @@
 #define ISOTP_FC_FS_CTS         0x00U /* Continue To Send */
 #define ISOTP_FC_FS_WAIT        0x01U /* Wait */
 #define ISOTP_FC_FS_OVFLW       0x02U /* Overflow */
+#define ISOTP_FC_MIN_DLC        3U    /* PCI + BS + STmin */
+#define ISOTP_SF_HDR_LEN        1U
+#define ISOTP_CF_HDR_LEN        1U
+#define ISOTP_TX_TIMEOUT_MS     20U
 
 /* Shared Pool of 3x 4,095-Byte Multi-Frame Assembly Buffers (12.3 KB total in .bss) */
 static isotp_mf_buf_t s_mf_pool[VCI_MF_POOL_COUNT];
@@ -137,24 +141,34 @@ static uint32_t derive_fc_tx_can_id(uint32_t rx_resp_id, const isotp_config_t *c
     return cfg->can_req_id;
 }
 
+static uint8_t resolve_frame_dlc(uint8_t used_bytes, uint8_t filler_byte_handling)
+{
+    return (filler_byte_handling != 0U) ? VCI_CAN_MAX_DLC : used_bytes;
+}
+
 static esp_err_t send_fc_frame(
     uint32_t fc_tx_id,
     uint8_t fs,
     uint8_t bs,
     uint8_t stmin,
-    uint8_t filler_byte
+    uint8_t filler_byte,
+    uint8_t filler_byte_handling
 )
 {
+    uint8_t dlc = resolve_frame_dlc(ISOTP_FC_MIN_DLC, filler_byte_handling);
     vci_can_frame_t fc = {
         .id      = fc_tx_id,
         .is_extd = (fc_tx_id > 0x7FFU),
-        .dlc     = 8U,
+        .is_rtr  = false,
+        .dlc     = dlc,
     };
-    memset(fc.data, filler_byte, sizeof(fc.data));
+    if (filler_byte_handling != 0U) {
+        memset(fc.data, filler_byte, sizeof(fc.data));
+    }
     fc.data[0] = (uint8_t)((ISOTP_PCI_FC << 4) | (fs & 0x0FU));
     fc.data[1] = bs;
     fc.data[2] = stmin;
-    return can_hal_send(&fc, 20);
+    return can_hal_send(&fc, ISOTP_TX_TIMEOUT_MS);
 }
 
 void isotp_rx_init(isotp_rx_ctx_t *ctx, uint8_t *cll_sf_buf)
@@ -195,28 +209,33 @@ esp_err_t isotp_send_pdu(
 
     /* 1. Single-Frame TX (<= 7 bytes) */
     if (pdu_len <= 7U) {
+        uint8_t used_len = (uint8_t)(ISOTP_SF_HDR_LEN + pdu_len);
         vci_can_frame_t sf = {
             .id      = cfg->can_req_id,
             .is_extd = (cfg->can_req_id > 0x7FFU),
-            .dlc     = 8U,
+            .is_rtr  = false,
+            .dlc     = resolve_frame_dlc(used_len, cfg->filler_byte_handling),
         };
-        memset(sf.data, cfg->can_filler_byte, sizeof(sf.data));
+        if (cfg->filler_byte_handling != 0U) {
+            memset(sf.data, cfg->can_filler_byte, sizeof(sf.data));
+        }
         sf.data[0] = (uint8_t)(pdu_len & 0x0FU);
         memcpy(&sf.data[1], pdu, pdu_len);
-        return can_hal_send(&sf, 20);
+        return can_hal_send(&sf, ISOTP_TX_TIMEOUT_MS);
     }
 
     /* 2. Multi-Frame TX (8..4095 bytes): Send First Frame (FF) */
     vci_can_frame_t ff = {
         .id      = cfg->can_req_id,
         .is_extd = (cfg->can_req_id > 0x7FFU),
-        .dlc     = 8U,
+        .is_rtr  = false,
+        .dlc     = VCI_CAN_MAX_DLC,
     };
     ff.data[0] = (uint8_t)((ISOTP_PCI_FF << 4) | ((pdu_len >> 8) & 0x0FU));
     ff.data[1] = (uint8_t)(pdu_len & 0xFFU);
     memcpy(&ff.data[2], pdu, 6U);
 
-    esp_err_t err = can_hal_send(&ff, 20);
+    esp_err_t err = can_hal_send(&ff, ISOTP_TX_TIMEOUT_MS);
     if (err != ESP_OK) {
         return err;
     }
@@ -268,21 +287,29 @@ esp_err_t isotp_send_pdu(
             esp_rom_delay_us(delay_us);
         }
 
-        vci_can_frame_t cf = {
-            .id      = cfg->can_req_id,
-            .is_extd = (cfg->can_req_id > 0x7FFU),
-            .dlc     = 8U,
-        };
-        memset(cf.data, cfg->can_filler_byte, sizeof(cf.data));
-        cf.data[0] = (uint8_t)((ISOTP_PCI_CF << 4) | (sn & 0x0FU));
-
         uint16_t chunk = pdu_len - offset;
         if (chunk > 7U) {
             chunk = 7U;
         }
+        bool    is_final_cf = ((offset + chunk) >= pdu_len);
+        uint8_t used_len    = (uint8_t)(ISOTP_CF_HDR_LEN + chunk);
+        uint8_t cf_dlc      = is_final_cf
+                            ? resolve_frame_dlc(used_len, cfg->filler_byte_handling)
+                            : VCI_CAN_MAX_DLC;
+
+        vci_can_frame_t cf = {
+            .id      = cfg->can_req_id,
+            .is_extd = (cfg->can_req_id > 0x7FFU),
+            .is_rtr  = false,
+            .dlc     = cf_dlc,
+        };
+        if (cf_dlc == VCI_CAN_MAX_DLC && used_len < VCI_CAN_MAX_DLC) {
+            memset(cf.data, cfg->can_filler_byte, sizeof(cf.data));
+        }
+        cf.data[0] = (uint8_t)((ISOTP_PCI_CF << 4) | (sn & 0x0FU));
         memcpy(&cf.data[1], &pdu[offset], chunk);
 
-        err = can_hal_send(&cf, 20);
+        err = can_hal_send(&cf, ISOTP_TX_TIMEOUT_MS);
         if (err != ESP_OK) {
             return err;
         }
@@ -343,14 +370,14 @@ isotp_rx_status_t isotp_rx_feed_frame(
                 return ISOTP_RX_IGNORED;
             }
             if (ff_len > ISOTP_MAX_PDU_LEN) {
-                (void)send_fc_frame(fc_id, ISOTP_FC_FS_OVFLW, 0U, 0U, cfg->can_filler_byte);
+                (void)send_fc_frame(fc_id, ISOTP_FC_FS_OVFLW, 0U, 0U, cfg->can_filler_byte, cfg->filler_byte_handling);
                 return ISOTP_RX_ERR_OVERFLOW;
             }
 
             isotp_mf_buf_t *mf = alloc_mf_buf(cfg->cll_id, frame->id);
             if (mf == NULL) {
                 /* All 3x 4,095B Multi-Frame buffers are already in use */
-                (void)send_fc_frame(fc_id, ISOTP_FC_FS_OVFLW, 0U, 0U, cfg->can_filler_byte);
+                (void)send_fc_frame(fc_id, ISOTP_FC_FS_OVFLW, 0U, 0U, cfg->can_filler_byte, cfg->filler_byte_handling);
                 return ISOTP_RX_ERR_OVERFLOW;
             }
 
@@ -371,7 +398,8 @@ isotp_rx_status_t isotp_rx_feed_frame(
                     ISOTP_FC_FS_CTS,
                     cfg->fc_bs,
                     cfg->fc_stmin,
-                    cfg->can_filler_byte
+                    cfg->can_filler_byte,
+                    cfg->filler_byte_handling
                 ) != ESP_OK) {
                 mf->in_use       = false;
                 mf->owner_cll_id = 0U;
@@ -439,7 +467,8 @@ isotp_rx_status_t isotp_rx_feed_frame(
                             ISOTP_FC_FS_CTS,
                             cfg->fc_bs,
                             cfg->fc_stmin,
-                            cfg->can_filler_byte
+                            cfg->can_filler_byte,
+                            cfg->filler_byte_handling
                         ) != ESP_OK) {
                         mf->in_use       = false;
                         mf->owner_cll_id = 0U;

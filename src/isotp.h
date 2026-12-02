@@ -48,9 +48,10 @@ typedef struct {
     uint8_t  cll_id;            /* Target CLL_ID (1..8) */
     uint32_t can_req_id;        /* Outgoing Tester CAN ID (from COP or CP_CAN_PHYS_REQ_ID) */
     uint32_t can_resp_id;       /* Expected ECU Response CAN ID (CP_CAN_RESP_USDT_ID) */
-    uint8_t  addressing_type;   /* CP_ADDRESSING_TYPE (0=FUNCTIONAL, 1=PHYSICAL) */
-    uint8_t  can_filler_byte;   /* CP_CAN_FILLER_BYTE */
-    uint8_t  fc_bs;             /* CP_BLOCK_SIZE */
+    uint8_t  addressing_type;       /* CP_ADDRESSING_TYPE (0=FUNCTIONAL, 1=PHYSICAL) */
+    uint8_t  can_filler_byte;       /* CP_CAN_FILLER_BYTE */
+    uint8_t  filler_byte_handling;  /* CP_CAN_FILLER_BYTE_HANDLING (0=unpadded variable DLC, 1=padded DLC=8) */
+    uint8_t  fc_bs;                 /* CP_BLOCK_SIZE */
     uint8_t  fc_stmin;          /* CP_ST_MIN (0..127 ms or 0xF1..0xF9 = 100..900 us) */
     uint32_t n_bs_ms;           /* CP_N_BS_MS */
     uint32_t n_cr_ms;           /* CP_N_CR_MS */

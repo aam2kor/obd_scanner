@@ -6,6 +6,7 @@
 
 #include "dpdu_protocol.h"
 #include "can_hal.h"
+#include "ecu_sim.h"
 #include "isotp.h"
 #include "led_status.h"
 #include "ble_nus.h"
@@ -314,9 +315,10 @@ static void reset_cll_defaults(dpdu_cll_t *cll, uint8_t cll_id)
     cll->baudrate_bps       = 500000UL;     /* CP_BAUDRATE */
     cll->can_req_id         = 0x7DFUL;      /* CP_CAN_PHYS_REQ_ID */
     cll->can_resp_id        = 0x7E8UL;      /* CP_CAN_RESP_USDT_ID */
-    cll->addressing_type    = DPDU_ADDR_FUNCTIONAL;
-    cll->can_filler_byte    = 0xCCUL;       /* CP_CAN_FILLER_BYTE */
-    cll->isotp_bs           = 0UL;          /* CP_BLOCK_SIZE */
+    cll->addressing_type     = DPDU_ADDR_FUNCTIONAL;
+    cll->can_filler_byte     = 0xCCUL;       /* CP_CAN_FILLER_BYTE */
+    cll->can_filler_handling = 1UL;          /* CP_CAN_FILLER_BYTE_HANDLING (1 = padded DLC=8) */
+    cll->isotp_bs            = 0UL;          /* CP_BLOCK_SIZE */
     cll->isotp_stmin        = 0UL;          /* CP_ST_MIN */
     cll->isotp_n_bs_ms      = 1000UL;       /* CP_N_BS_MS */
     cll->isotp_n_cr_ms      = 1000UL;       /* CP_N_CR_MS */
@@ -337,6 +339,7 @@ void dpdu_engine_init(dpdu_vci_state_t *state)
         reset_cll_defaults(&state->clls[i], (uint8_t)(i + 1U));
     }
     isotp_mf_pool_reset_all();
+    can_hal_filter_reset_all();
     led_status_set_mode(VCI_LED_DISCONNECTED);
 }
 
@@ -367,6 +370,7 @@ void dpdu_engine_destruct_all(dpdu_vci_state_t *state, dpdu_send_pkt_fn_t send_f
     portEXIT_CRITICAL(&s_vci_spinlock);
 
     isotp_mf_pool_reset_all();
+    can_hal_filter_reset_all();
     can_hal_stop();
     if (!ota_manager_is_active()) {
         led_status_set_mode(VCI_LED_DISCONNECTED);
@@ -395,6 +399,99 @@ static bool is_supported_baudrate(uint32_t bps)
 static bool is_valid_stmin(uint32_t val)
 {
     return (val <= 0x7FUL) || (val >= 0xF1UL && val <= 0xF9UL);
+}
+
+static uint16_t clamp_u32_to_u16(uint32_t val)
+{
+    return (val > 0xFFFFUL) ? 0xFFFFU : (uint16_t)val;
+}
+
+static void handle_ioctl_get_can_state(uint8_t cop_id, dpdu_send_pkt_fn_t send_fn)
+{
+    can_bus_stats_t    bus_stats;
+    can_filter_stats_t flt_stats;
+    can_hal_get_bus_stats(&bus_stats);
+    can_hal_filter_get_stats(&flt_stats);
+
+    uint8_t rsp[24];
+    memset(rsp, 0, sizeof(rsp));
+    rsp[0] = (uint8_t)bus_stats.state;
+    rsp[1] = bus_stats.bus_mode;
+    write_u16_le(&rsp[2], bus_stats.baud_khz);
+    rsp[4] = flt_stats.active_pass_count;
+    write_u32_le(&rsp[8], bus_stats.bus_off_count);
+    write_u32_le(&rsp[12], bus_stats.recovery_count);
+    write_u32_le(&rsp[16], flt_stats.rx_accepted);
+    write_u16_le(&rsp[20], clamp_u32_to_u16(flt_stats.rx_dropped_rtr));
+    write_u16_le(&rsp[22], clamp_u32_to_u16(flt_stats.rx_dropped_filter));
+    emit_ack(send_fn, 0U, cop_id, PDU_STATUS_NOERROR, rsp, sizeof(rsp));
+}
+
+static void handle_ioctl_sim_get_last_rx(uint8_t cop_id, dpdu_send_pkt_fn_t send_fn)
+{
+    can_bus_stats_t bus_stats;
+    can_hal_get_bus_stats(&bus_stats);
+    if (bus_stats.bus_mode != VCI_BUS_MODE_SIM_LOOPBACK) {
+        emit_ack(send_fn, 0U, cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+        return;
+    }
+
+    ecu_sim_last_rx_t info;
+    ecu_sim_get_last_rx(&info);
+
+    uint8_t rsp[12];
+    memset(rsp, 0, sizeof(rsp));
+    write_u32_le(&rsp[0], info.rx_count);
+    write_u32_le(&rsp[4], info.last_id);
+    rsp[8]  = info.last_dlc;
+    rsp[9]  = info.last_is_extd ? 1U : 0U;
+    rsp[10] = info.last_filler_byte;
+    emit_ack(send_fn, 0U, cop_id, PDU_STATUS_NOERROR, rsp, sizeof(rsp));
+}
+
+static void handle_ioctl_sim_inject_rx_frame(const dpdu_frame_t *cmd, dpdu_send_pkt_fn_t send_fn)
+{
+    /* [ioctl(2B) | id(4B LE) | is_extd(1B) | is_rtr(1B) | eval_now(1B) | dlc(1B) | data(0..8B)] */
+    if (cmd->length < 10U) {
+        emit_ack(send_fn, 0U, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+        return;
+    }
+
+    uint32_t id       = read_u32_le(&cmd->payload[2]);
+    uint8_t  is_extd  = cmd->payload[6];
+    uint8_t  is_rtr   = cmd->payload[7];
+    uint8_t  eval_now = cmd->payload[8];
+    uint8_t  dlc      = cmd->payload[9];
+
+    if (is_extd > 1U || is_rtr > 1U || eval_now > 1U ||
+        dlc > VCI_CAN_MAX_DLC || cmd->length < (uint16_t)(10U + dlc)) {
+        emit_ack(send_fn, 0U, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+        return;
+    }
+
+    vci_can_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.id      = id;
+    frame.is_extd = (is_extd != 0U);
+    frame.is_rtr  = (is_rtr != 0U);
+    frame.dlc     = dlc;
+    if (dlc > 0U) {
+        memcpy(frame.data, &cmd->payload[10], dlc);
+    }
+
+    bool accepted = false;
+    esp_err_t err = can_hal_sim_inject_rx_frame(&frame, (eval_now != 0U), &accepted);
+    if (err != ESP_OK) {
+        emit_ack(send_fn, 0U, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+        return;
+    }
+
+    if (eval_now != 0U) {
+        uint8_t rsp[1] = { accepted ? 1U : 0U };
+        emit_ack(send_fn, 0U, cmd->cop_id, PDU_STATUS_NOERROR, rsp, sizeof(rsp));
+    } else {
+        emit_ack(send_fn, 0U, cmd->cop_id, PDU_STATUS_NOERROR, NULL, 0U);
+    }
 }
 
 static void handle_mod_ctrl_ioctl(
@@ -434,9 +531,112 @@ static void handle_mod_ctrl_ioctl(
             emit_ack(send_fn, 0U, cmd->cop_id, PDU_STATUS_NOERROR, rsp, sizeof(rsp));
             break;
         }
+        case PDU_IOCTL_GET_CAN_STATE:
+            handle_ioctl_get_can_state(cmd->cop_id, send_fn);
+            break;
+        case PDU_IOCTL_SIM_INJECT_BUS_OFF: {
+            esp_err_t err = can_hal_sim_inject_bus_off();
+            uint8_t status = (err == ESP_OK) ? PDU_STATUS_NOERROR : PDU_STATUS_INVALID_ARG;
+            emit_ack(send_fn, 0U, cmd->cop_id, status, NULL, 0U);
+            break;
+        }
+        case PDU_IOCTL_SIM_GET_LAST_RX:
+            handle_ioctl_sim_get_last_rx(cmd->cop_id, send_fn);
+            break;
+        case PDU_IOCTL_SIM_INJECT_RX_FRAME:
+            handle_ioctl_sim_inject_rx_frame(cmd, send_fn);
+            break;
         default:
             emit_ack(send_fn, 0U, cmd->cop_id, PDU_ERR_FCT_NOT_SUPPORTED, NULL, 0U);
             break;
+    }
+}
+
+static void handle_filter_ctrl_cmd(const dpdu_frame_t *cmd, dpdu_send_pkt_fn_t send_fn)
+{
+    if (cmd->cll_id > VCI_MAX_CLLS || cmd->length < 1U) {
+        emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+        return;
+    }
+
+    uint8_t sub_op = cmd->payload[0];
+    switch (sub_op) {
+        case PDU_FLT_OP_START_PASS: {
+            if (cmd->length != 10U) {
+                emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+                return;
+            }
+            uint8_t  is_extd = cmd->payload[1];
+            uint32_t pattern = read_u32_le(&cmd->payload[2]);
+            uint32_t mask    = read_u32_le(&cmd->payload[6]);
+            if (is_extd > 1U) {
+                emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+                return;
+            }
+            uint32_t id_limit = (is_extd != 0U) ? CAN_EXT_ID_MASK : CAN_STD_ID_MASK;
+            if (pattern > id_limit || mask > id_limit) {
+                emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+                return;
+            }
+
+            uint8_t handle = 0U;
+            if (!can_hal_filter_add_pass(cmd->cll_id, pattern, mask, (is_extd != 0U), &handle)) {
+                emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_ERR_COMM_PC_TO_VCI_OVERRUN, NULL, 0U);
+                return;
+            }
+            emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_NOERROR, &handle, 1U);
+            return;
+        }
+
+        case PDU_FLT_OP_STOP: {
+            if (cmd->length != 2U) {
+                emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+                return;
+            }
+            uint8_t handle = cmd->payload[1];
+            if (!can_hal_filter_remove_pass(cmd->cll_id, handle)) {
+                emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+                return;
+            }
+            emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_NOERROR, NULL, 0U);
+            return;
+        }
+
+        case PDU_FLT_OP_CLEAR: {
+            if (cmd->length != 1U) {
+                emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+                return;
+            }
+            can_hal_filter_clear_pass(cmd->cll_id);
+            emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_NOERROR, NULL, 0U);
+            return;
+        }
+
+        case PDU_FLT_OP_QUERY: {
+            if (cmd->length != 1U) {
+                emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+                return;
+            }
+            can_pass_filter_t entries[VCI_CAN_MAX_PASS_FILTERS];
+            uint8_t count = can_hal_filter_list_pass(cmd->cll_id, entries, VCI_CAN_MAX_PASS_FILTERS);
+            uint8_t rsp[1U + (VCI_CAN_MAX_PASS_FILTERS * 12U)];
+            rsp[0] = count;
+            for (uint8_t i = 0U; i < count; i++) {
+                uint8_t *dst = &rsp[1U + (i * 12U)];
+                dst[0] = entries[i].handle;
+                dst[1] = entries[i].owner_cll_id;
+                dst[2] = entries[i].is_extd ? 1U : 0U;
+                dst[3] = 0U;
+                write_u32_le(&dst[4], entries[i].pattern);
+                write_u32_le(&dst[8], entries[i].mask);
+            }
+            emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_NOERROR, rsp, (uint16_t)(1U + (count * 12U)));
+            return;
+        }
+
+        default:
+            emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+            return;
     }
 }
 
@@ -463,6 +663,10 @@ void dpdu_engine_handle_host_cmd(
 
         case PDU_CMD_MOD_CTRL:
             handle_mod_ctrl_ioctl(state, cmd, send_fn);
+            return;
+
+        case PDU_CMD_FILTER_CTRL:
+            handle_filter_ctrl_cmd(cmd, send_fn);
             return;
 
         case PDU_CMD_CONNECT: {
@@ -509,6 +713,13 @@ void dpdu_engine_handle_host_cmd(
             cll->next_allowed_tx_us = 0LL;
             portEXIT_CRITICAL(&s_vci_spinlock);
 
+            can_hal_filter_set_cll_binding(
+                cll->cll_id,
+                cll->can_req_id,
+                cll->can_resp_id,
+                (uint8_t)cll->addressing_type
+            );
+
             led_status_set_mode(VCI_LED_CONNECTED_IDLE);
             emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_NOERROR, NULL, 0U);
             emit_it_status(send_fn, cmd->cll_id, 0U, PDU_CLLST_ONLINE);
@@ -553,6 +764,7 @@ void dpdu_engine_handle_host_cmd(
             portEXIT_CRITICAL(&s_vci_spinlock);
 
             isotp_mf_pool_release_cll(cmd->cll_id);
+            can_hal_filter_clear_cll(cmd->cll_id);
             if (stop_can) {
                 can_hal_stop();
                 if (!ota_manager_is_active()) {
@@ -600,9 +812,15 @@ void dpdu_engine_handle_host_cmd(
                     break;
                 case CP_CAN_PHYS_REQ_ID:
                     cll->can_req_id = param_val;
+                    if (cll->online) {
+                        can_hal_filter_set_cll_binding(cll->cll_id, cll->can_req_id, cll->can_resp_id, (uint8_t)cll->addressing_type);
+                    }
                     break;
                 case CP_CAN_RESP_USDT_ID:
                     cll->can_resp_id = param_val;
+                    if (cll->online) {
+                        can_hal_filter_set_cll_binding(cll->cll_id, cll->can_req_id, cll->can_resp_id, (uint8_t)cll->addressing_type);
+                    }
                     break;
                 case CP_ADDRESSING_TYPE:
                     if (param_val > DPDU_ADDR_PHYSICAL) {
@@ -610,6 +828,9 @@ void dpdu_engine_handle_host_cmd(
                         return;
                     }
                     cll->addressing_type = param_val;
+                    if (cll->online) {
+                        can_hal_filter_set_cll_binding(cll->cll_id, cll->can_req_id, cll->can_resp_id, (uint8_t)cll->addressing_type);
+                    }
                     break;
                 case CP_CAN_FILLER_BYTE:
                     if (param_val > 0xFFUL) {
@@ -617,6 +838,13 @@ void dpdu_engine_handle_host_cmd(
                         return;
                     }
                     cll->can_filler_byte = param_val;
+                    break;
+                case CP_CAN_FILLER_BYTE_HANDLING:
+                    if (param_val > 1UL) {
+                        emit_ack(send_fn, cmd->cll_id, cmd->cop_id, PDU_STATUS_INVALID_ARG, NULL, 0U);
+                        return;
+                    }
+                    cll->can_filler_handling = param_val;
                     break;
                 case CP_BLOCK_SIZE:
                     if (param_val > 0xFFUL) {
@@ -696,7 +924,8 @@ void dpdu_engine_handle_host_cmd(
                 case CP_CAN_PHYS_REQ_ID:   val = cll->can_req_id;      break;
                 case CP_CAN_RESP_USDT_ID:  val = cll->can_resp_id;     break;
                 case CP_ADDRESSING_TYPE:   val = cll->addressing_type; break;
-                case CP_CAN_FILLER_BYTE:   val = cll->can_filler_byte; break;
+                case CP_CAN_FILLER_BYTE:          val = cll->can_filler_byte;     break;
+                case CP_CAN_FILLER_BYTE_HANDLING: val = cll->can_filler_handling; break;
                 case CP_BLOCK_SIZE:        val = cll->isotp_bs;        break;
                 case CP_ST_MIN:            val = cll->isotp_stmin;     break;
                 case CP_N_BS_MS:           val = cll->isotp_n_bs_ms;   break;
@@ -973,16 +1202,21 @@ static void execute_one_cop_cycle(
                     req_id == 0x18DB33F1UL);
 
     isotp_config_t isotp_cfg = {
-        .cll_id          = cll_id,
-        .can_req_id      = req_id,
-        .can_resp_id     = cll->can_resp_id,
-        .addressing_type = is_func ? DPDU_ADDR_FUNCTIONAL : DPDU_ADDR_PHYSICAL,
-        .can_filler_byte = (uint8_t)(cll->can_filler_byte & 0xFFU),
-        .fc_bs           = (uint8_t)(cll->isotp_bs & 0xFFU),
-        .fc_stmin        = (uint8_t)(cll->isotp_stmin & 0xFFU),
-        .n_bs_ms         = cll->isotp_n_bs_ms,
-        .n_cr_ms         = cll->isotp_n_cr_ms,
+        .cll_id               = cll_id,
+        .can_req_id           = req_id,
+        .can_resp_id          = cll->can_resp_id,
+        .addressing_type      = is_func ? DPDU_ADDR_FUNCTIONAL : DPDU_ADDR_PHYSICAL,
+        .can_filler_byte      = (uint8_t)(cll->can_filler_byte & 0xFFU),
+        .filler_byte_handling = (uint8_t)(cll->can_filler_handling & 0x01U),
+        .fc_bs                = (uint8_t)(cll->isotp_bs & 0xFFU),
+        .fc_stmin             = (uint8_t)(cll->isotp_stmin & 0xFFU),
+        .n_bs_ms              = cll->isotp_n_bs_ms,
+        .n_cr_ms              = cll->isotp_n_cr_ms,
     };
+
+    if (req_id != cll->can_req_id) {
+        can_hal_filter_set_cll_binding(cll_id, req_id, cll->can_resp_id, isotp_cfg.addressing_type);
+    }
 
     if (!slot->started) {
         slot->started = true;
@@ -998,8 +1232,18 @@ static void execute_one_cop_cycle(
     int64_t tx_start_us = esp_timer_get_time();
     esp_err_t tx_err = isotp_send_pdu(&isotp_cfg, tx_pdu, pdu_len);
     if (tx_err != ESP_OK) {
-        uint16_t err_code = (tx_err == ESP_ERR_TIMEOUT) ? PDU_ERR_EVT_RX_TIMEOUT : PDU_ERR_EVT_TX_ERROR;
-        uint16_t sub_code = (tx_err == ESP_ERR_TIMEOUT) ? PDU_ERR_ISOTP_TIMEOUT  : PDU_ERR_CAN_BUS_OFF;
+        uint16_t err_code;
+        uint16_t sub_code;
+        if (can_hal_get_state() != CAN_BUS_STATE_ONLINE_NORMAL) {
+            err_code = PDU_ERR_EVT_PROT_ERR;
+            sub_code = PDU_ERR_CAN_BUS_OFF;
+        } else if (tx_err == ESP_ERR_TIMEOUT) {
+            err_code = PDU_ERR_EVT_RX_TIMEOUT;
+            sub_code = PDU_ERR_ISOTP_TIMEOUT;
+        } else {
+            err_code = PDU_ERR_EVT_TX_ERROR;
+            sub_code = PDU_ERR_CAN_BUS_OFF;
+        }
         emit_it_error(send_fn, cll_id, cop_id, err_code, sub_code);
         pop_cll_head_cop(state, cll);
         emit_it_status(send_fn, cll_id, cop_id, PDU_COPST_FINISHED);
@@ -1031,6 +1275,8 @@ static void execute_one_cop_cycle(
     uint8_t recv_count  = 0U;
 
     while (esp_timer_get_time() < deadline_us) {
+        dpdu_engine_poll_bus(state, send_fn);
+
         if (is_cop_cancelled(cll, slot)) {
             isotp_rx_release(&rx_ctx);
             pop_cll_head_cop(state, cll);
@@ -1059,9 +1305,13 @@ static void execute_one_cop_cycle(
         }
 
         if (status == ISOTP_RX_ERR_SEQ || status == ISOTP_RX_ERR_OVERFLOW || status == ISOTP_RX_ERR_FC_TX) {
+            uint16_t sub_code = (status == ISOTP_RX_ERR_FC_TX &&
+                                 can_hal_get_state() != CAN_BUS_STATE_ONLINE_NORMAL)
+                              ? PDU_ERR_CAN_BUS_OFF
+                              : PDU_ERR_MALFORMED_FRAME;
             isotp_rx_release(&rx_ctx);
             update_cll_p3_deadline(cll, req_id, esp_timer_get_time());
-            emit_it_error(send_fn, cll_id, cop_id, PDU_ERR_EVT_PROT_ERR, PDU_ERR_MALFORMED_FRAME);
+            emit_it_error(send_fn, cll_id, cop_id, PDU_ERR_EVT_PROT_ERR, sub_code);
             pop_cll_head_cop(state, cll);
             emit_it_status(send_fn, cll_id, cop_id, PDU_COPST_FINISHED);
             return;
@@ -1133,6 +1383,18 @@ static void execute_one_cop_cycle(
     );
     pop_cll_head_cop(state, cll);
     emit_it_status(send_fn, cll_id, cop_id, PDU_COPST_FINISHED);
+}
+
+void dpdu_engine_poll_bus(
+    dpdu_vci_state_t *state,
+    dpdu_send_pkt_fn_t send_fn
+)
+{
+    (void)state;
+    can_hal_poll();
+    if (can_hal_consume_bus_off_event()) {
+        emit_it_error(send_fn, 0U, 0U, PDU_ERR_EVT_PROT_ERR, PDU_ERR_CAN_BUS_OFF);
+    }
 }
 
 bool dpdu_engine_step_round_robin(
@@ -1216,7 +1478,11 @@ bool dpdu_engine_step_round_robin(
             continue;
         }
 
+        uint32_t cop_req_id = (head->req_can_id != 0UL) ? head->req_can_id : cll->can_req_id;
         execute_one_cop_cycle(state, cll, head, send_fn);
+        if (cll->online && cop_req_id != cll->can_req_id) {
+            can_hal_filter_set_cll_binding(cll->cll_id, cll->can_req_id, cll->can_resp_id, (uint8_t)cll->addressing_type);
+        }
         return true;
     }
 

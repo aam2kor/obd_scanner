@@ -34,6 +34,7 @@ typedef enum {
     PDU_CMD_GET_STATUS                      = 0x06, /* Module/CLL Diagnostics Status Query */
     PDU_CMD_GET_COMPARAM                    = 0x07, /* GetComParam (CLL_ID=1..8): [Param_ID(2B)] */
     PDU_CMD_MOD_CTRL                        = 0x08, /* Module IOCTL / GetVersion (CLL_ID=0x00): [IOCTL_ID(2B)] */
+    PDU_CMD_FILTER_CTRL                     = 0x09, /* CAN RX Filter Control (CLL_ID=0..8): [SubOp(1B)|...] */
 
     /* Vendor Wireless Bluetooth OTA Commands (CLL_ID=0x00) */
     PDU_CMD_OTA_BEGIN                       = 0x10, /* [image_size(4B LE)|sha256(32B)] -> ACK [max_chunk(2B)|slot_size(4B)] */
@@ -77,11 +78,25 @@ typedef enum {
 #define PDU_STATUS_BUSY                     PDU_ERR_COMM_PC_TO_VCI_OVERRUN
 #define PDU_STATUS_UNSUPPORTED              PDU_ERR_FCT_NOT_SUPPORTED
 
+/* CAN RX Filter Control Sub-Opcodes (PDU_CMD_FILTER_CTRL = 0x09, Payload Byte 0) */
+typedef enum {
+    PDU_FLT_OP_START_PASS                   = 0x01, /* [0x01|is_extd(1B)|pattern(4B LE)|mask(4B LE)] -> ACK [handle(1B)] */
+    PDU_FLT_OP_STOP                         = 0x02, /* [0x02|handle(1B)] -> ACK [] */
+    PDU_FLT_OP_CLEAR                        = 0x03, /* [0x03] -> ACK [] */
+    PDU_FLT_OP_QUERY                        = 0x04, /* [0x04] -> ACK [count(1B)|entries(12B*n)] */
+} dpdu_filter_op_t;
+
 /* Module IOCTL IDs (for PDU_CMD_MOD_CTRL = 0x08 with CLL_ID = 0x00) */
 typedef enum {
     PDU_IOCTL_READ_VBATT                    = 0x0001, /* Returns [VBatt_mV: 4B LE] */
     PDU_IOCTL_GET_CABLE_ID                  = 0x0002, /* Returns [Cable_ID: 4B LE] (SAE J1962 16-pin) */
     PDU_IOCTL_GET_VERSION                   = 0x0003, /* PDUGetVersion: Returns [FW(4B)|HW(4B)|Serial(8B)] */
+
+    /* Vendor CAN Diagnostics & Loopback-Only Verification IOCTLs (FR-009 / ADR-003) */
+    PDU_IOCTL_GET_CAN_STATE                 = 0xF001, /* Returns 24B CAN bus state, Bus-Off & filter counters */
+    PDU_IOCTL_SIM_INJECT_BUS_OFF            = 0xF002, /* Loopback-only: inject simulated Bus-Off fault */
+    PDU_IOCTL_SIM_GET_LAST_RX               = 0xF003, /* Loopback-only: returns 12B Virtual ECU last-RX metadata */
+    PDU_IOCTL_SIM_INJECT_RX_FRAME           = 0xF004, /* Loopback-only: evaluate or enqueue synthetic CAN RX frame */
 } dpdu_ioctl_id_t;
 
 /* D-PDU Status Codes (2B LE in 0x82 PDU_IT_STATUS) */
@@ -136,6 +151,7 @@ typedef enum {
     CP_P2_STAR_MS                           = 0x000B, /* Default: 5000 ms */
     CP_P3_PHYS_MS                           = 0x000C, /* Default: 5 ms */
     CP_P3_FUNC_MS                           = 0x000D, /* Default: 50 ms */
+    CP_CAN_FILLER_BYTE_HANDLING             = 0x000E, /* Default: 1 (0 = unpadded variable DLC, 1 = padded DLC=8) */
 
     /* Vendor BLE Transport ComParams */
     CP_BLE_CONN_INTERVAL                    = 0xF001, /* Connection Interval in us (itvl * 1250) */
@@ -241,12 +257,13 @@ typedef struct {
     uint8_t         cll_id;             /* 1..8 */
     bool            online;             /* True when in PDU_CLLST_ONLINE / COMM_STARTED */
 
-    /* 13 ISO 22900-2 Annex B ComParams */
+    /* 14 ISO 22900-2 Annex B ComParams */
     uint32_t        baudrate_bps;       /* CP_BAUDRATE */
     uint32_t        can_req_id;         /* CP_CAN_PHYS_REQ_ID */
     uint32_t        can_resp_id;        /* CP_CAN_RESP_USDT_ID */
     uint32_t        addressing_type;    /* CP_ADDRESSING_TYPE (0=FUNC, 1=PHYS) */
     uint32_t        can_filler_byte;    /* CP_CAN_FILLER_BYTE */
+    uint32_t        can_filler_handling;/* CP_CAN_FILLER_BYTE_HANDLING (0=unpadded, 1=padded DLC=8) */
     uint32_t        isotp_bs;           /* CP_BLOCK_SIZE */
     uint32_t        isotp_stmin;        /* CP_ST_MIN (0..127 ms or 0xF1..0xF9 = 100..900 us) */
     uint32_t        isotp_n_bs_ms;      /* CP_N_BS_MS */
@@ -358,6 +375,14 @@ void dpdu_engine_handle_host_cmd(
     const dpdu_frame_t *cmd,
     dpdu_send_pkt_fn_t send_fn,
     bool from_wireless
+);
+
+/**
+ * @brief Poll CAN HAL Bus-Off recovery FSM on Core 1 and emit 0x83 PDU_IT_ERROR on Bus-Off entry.
+ */
+void dpdu_engine_poll_bus(
+    dpdu_vci_state_t *state,
+    dpdu_send_pkt_fn_t send_fn
 );
 
 /**

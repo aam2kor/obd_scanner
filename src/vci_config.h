@@ -10,9 +10,22 @@
 #include "driver/uart.h"
 
 /* Hardware Pin Mapping */
-#define VCI_LED_GPIO                GPIO_NUM_2
-#define VCI_CAN_TX_GPIO             GPIO_NUM_21
-#define VCI_CAN_RX_GPIO             GPIO_NUM_22
+#define VCI_LED_GPIO                    GPIO_NUM_2
+#define VCI_CAN_TX_GPIO                 GPIO_NUM_21
+#define VCI_CAN_RX_GPIO                 GPIO_NUM_22
+
+/* Optional CAN Transceiver Standby GPIO (SYS-002 / FR-001)
+ * Set to GPIO_NUM_NC on bare dev boards without a physical CAN transceiver.
+ * Standard automotive transceivers (TJA1051T/3, MCP2562, SN65HVD230): HIGH = Standby, LOW = Normal.
+ */
+#define VCI_CAN_STBY_GPIO               GPIO_NUM_NC
+#define VCI_CAN_STBY_ACTIVE_HIGH        1U
+
+/* CAN Data-Link Layer Hardening Limits (SYS-008 / SYS-009) */
+#define VCI_CAN_MAX_PASS_FILTERS        16U     /* Up to 16 concurrent dynamic PDU_FLT_PASS slots */
+#define VCI_CAN_BUS_OFF_BACKOFF_MS      1000UL  /* Mandatory >= 1,000 ms Bus-Off recovery back-off */
+#define VCI_CAN_TWAI_RX_QUEUE_LEN       64U     /* Expanded TWAI RX FIFO for 500 kbps burst traffic */
+#define VCI_CAN_TWAI_TX_QUEUE_LEN       16U
 
 /* Host UART Configuration */
 #define VCI_HOST_UART_NUM           UART_NUM_0
