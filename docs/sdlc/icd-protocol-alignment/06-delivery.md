@@ -2,10 +2,10 @@
 
 - **Feature Slug**: `icd-protocol-alignment`
 - **Owner**: `delivery-manager`
-- **Status**: `In Review`
+- **Status**: `Approved`
 - **Verdict**: `Go`
 - **Last Updated**: `2026-12-02`
-- **Target Branch / Commit**: `main` / `<pending>`
+- **Target Branch / Commit**: `main` / `52e23fb` (`52e23fb67fb7264d78e022b52129ec622096de7c`)
 
 ---
 
